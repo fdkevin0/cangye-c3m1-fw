@@ -135,10 +135,12 @@ version = "0.1.0"
 dependencies = [
  "c3m1-core",
  "c3m1-storage",
+ "c3m1-ui",
  "cortex-m",
  "cortex-m-rt",
  "defmt",
  "defmt-rtt",
+ "embedded-graphics",
  "panic-probe",
  "rtic",
  "stm32f1",

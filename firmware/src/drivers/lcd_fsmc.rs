@@ -1,43 +1,45 @@
 //! 8-bit 8080 FSMC Bank 1 driver for the C3M1 2.0" IPS TFT (`ZJY200K-IF09`,
-//! ST7789V2/V3 controller, 240x320).
+//! ST7789V2/V3 controller, `320 x 240` landscape default).
 //!
-//! Hardware contract on C3M1 production PCB:
-//! - Bus width: 8-bit (`FSMC_D0..D7` = `PD14, PD15, PD0, PD1, PE7..PE10`)
-//! - Control: `NOE = PD4`, `NWE = PD5`, `RS/DC = FSMC_A10 = PG0`, `CS` hardwired GND
-//! - Register address (`A10 = 0`): `0x6000_0000`
-//! - GRAM/data address (`A10 = 1`): `0x6000_0400`
-//! - Backlight: `PF4` (`LCDEN`, NPN `Q3` active-high; pulled up externally by `R9`)
-//! - Hardware reset: `PF5` (`LCDRST`, active-low)
+//! Hardware contract on the verified C3M1 production PCB:
+//! - Active orientation: `320 x 240` landscape (`MADCTL = 0xA0`, FPC ribbon on left edge).
+//! - Bus width: 8-bit (`FSMC_D0..D7` = `PD14, PD15, PD0, PD1, PE7..PE10`).
+//! - Control: `NOE = PD4`, `NWE = PD5`, `RS/DC = FSMC_A10 = PG0`, `CS` hardwired GND.
+//! - Register address (`A10 = 0`): `0x6000_0000`.
+//! - GRAM/data address (`A10 = 1`): `0x6000_0400`.
+//! - Backlight: `PF4` (`LCDEN`, NPN `Q3` active-high; pulled up externally by `R9`).
+//! - Hardware reset: `PF5` (`LCDRST`, active-low).
+//!
+//! Implements [`c3m1_ui::Rgb565Canvas`] directly over FSMC with zero heap and zero
+//! RAM framebuffer allocation.
 
 use core::fmt;
 use core::ptr;
 
+use c3m1_ui::Rgb565Canvas;
 use stm32f1::stm32f103 as pac;
 
 use crate::board::{self, pins, LCD_RAM_ADDR, LCD_REG_ADDR};
 
-/// Native panel width in portrait orientation (pixels).
-pub const PANEL_WIDTH: u16 = 240;
-/// Native panel height in portrait orientation (pixels).
-pub const PANEL_HEIGHT: u16 = 320;
+/// Active landscape display width in pixels (`320 px`, matching `c3m1-ui`).
+pub const SCREEN_WIDTH: u16 = c3m1_ui::SCREEN_WIDTH;
+/// Active landscape display height in pixels (`240 px`, matching `c3m1-ui`).
+pub const SCREEN_HEIGHT: u16 = c3m1_ui::SCREEN_HEIGHT;
 
-/// Common RGB565 colors for UI overlays and status screens.
-pub mod color {
-    pub const BLACK: u16 = 0x0000;
-    pub const RED: u16 = 0xF800;
-    pub const AMBER: u16 = 0xFD20;
-    pub const GREEN: u16 = 0x07E0;
-    pub const DARK_GRAY: u16 = 0x2104;
-}
+/// Native ST7789 portrait controller width (`240 px`).
+const PANEL_NATIVE_WIDTH: u16 = 240;
+/// Native ST7789 portrait controller height (`320 px`).
+const PANEL_NATIVE_HEIGHT: u16 = 320;
 
 /// Panel scan orientation controlled via ST7789 `MADCTL` (`0x36`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, defmt::Format)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, defmt::Format)]
 pub enum LcdOrientation {
-    /// 240x320 vertical portrait (`MADCTL = 0x00`).
+    /// `240 x 320` vertical portrait (`MADCTL = 0x00`).
     Portrait,
-    /// 320x240 landscape rotated 90 degrees (`MADCTL = 0x60`).
+    /// `320 x 240` landscape rotated 90 degrees (`MADCTL = 0x60`).
     Landscape,
-    /// 320x240 landscape rotated 270 degrees (`MADCTL = 0xA0`).
+    /// `320 x 240` production landscape (`MADCTL = 0xA0`, FPC on left edge).
+    #[default]
     LandscapeFlipped,
 }
 
@@ -54,26 +56,23 @@ impl LcdOrientation {
     #[must_use]
     const fn dimensions(self) -> (u16, u16) {
         match self {
-            Self::Portrait => (PANEL_WIDTH, PANEL_HEIGHT),
-            Self::Landscape | Self::LandscapeFlipped => (PANEL_HEIGHT, PANEL_WIDTH),
+            Self::Portrait => (PANEL_NATIVE_WIDTH, PANEL_NATIVE_HEIGHT),
+            Self::Landscape | Self::LandscapeFlipped => (SCREEN_WIDTH, SCREEN_HEIGHT),
         }
     }
 }
 
-/// Errors returned by bounded LCD drawing operations.
+/// Errors returned by bounded LCD window operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, defmt::Format)]
 pub enum LcdError {
-    /// Requested window lies outside the active display bounds or is inverted.
+    /// Requested window is empty, inverted, or exceeds active display bounds.
     OutOfBounds,
-    /// Supplied RGB565 byte slice has an odd length or does not match the window area.
-    BufferLengthMismatch,
 }
 
 impl fmt::Display for LcdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::OutOfBounds => f.write_str("LCD window coordinates out of bounds"),
-            Self::BufferLengthMismatch => f.write_str("pixel buffer length mismatches LCD window"),
         }
     }
 }
@@ -104,17 +103,17 @@ mod cmd {
     pub const PWCTRL1: u8 = 0xD0;
 }
 
-/// 8-bit 8080 FSMC Bank 1 ST7789V2/V3 display driver.
-pub struct St7789Lcd {
+/// Zero-framebuffer 8-bit 8080 FSMC Bank 1 ST7789V2/V3 display driver.
+pub struct LcdFsmc {
     _fsmc: pac::FSMC,
     width: u16,
     height: u16,
 }
 
-impl St7789Lcd {
+impl LcdFsmc {
     /// Configures FSMC Bank 1 for 8-bit 8080 mode, hardware-resets the panel via
-    /// `PF5`, initializes the ST7789V2/V3 registers, clears GRAM to black, and
-    /// leaves the backlight off until [`Self::backlight_on`] is called.
+    /// `PF5`, initializes the ST7789V2/V3 registers in `orientation`, clears GRAM
+    /// to black, and leaves the backlight off until [`Self::backlight_on`] is called.
     #[must_use]
     pub fn init(fsmc: pac::FSMC, orientation: LcdOrientation) -> Self {
         configure_fsmc_bank1(&fsmc);
@@ -129,20 +128,8 @@ impl St7789Lcd {
         lcd.backlight_off();
         lcd.hardware_reset();
         lcd.init_controller(orientation);
-        lcd.fill_screen(color::BLACK);
+        lcd.fill_screen(0x0000);
         lcd
-    }
-
-    /// Returns active display width in pixels for the current orientation.
-    #[must_use]
-    pub const fn width(&self) -> u16 {
-        self.width
-    }
-
-    /// Returns active display height in pixels for the current orientation.
-    #[must_use]
-    pub const fn height(&self) -> u16 {
-        self.height
     }
 
     /// Drives `PF4` (`LCDEN`) high to enable the LED backlight via NPN `Q3`.
@@ -151,7 +138,7 @@ impl St7789Lcd {
         reason = "enforces exclusive LCD backlight ownership"
     )]
     pub fn backlight_on(&mut self) {
-        // SAFETY: `St7789Lcd` exclusively owns PF4; BSRR write is atomic.
+        // SAFETY: `LcdFsmc` exclusively owns PF4; BSRR write is atomic.
         let gpiof = unsafe { &*pac::GPIOF::ptr() };
         board::set_pin_high(gpiof, pins::LCDEN_PF);
     }
@@ -162,12 +149,12 @@ impl St7789Lcd {
         reason = "enforces exclusive LCD backlight ownership"
     )]
     pub fn backlight_off(&mut self) {
-        // SAFETY: `St7789Lcd` exclusively owns PF4; BSRR write is atomic.
+        // SAFETY: `LcdFsmc` exclusively owns PF4; BSRR write is atomic.
         let gpiof = unsafe { &*pac::GPIOF::ptr() };
         board::set_pin_low(gpiof, pins::LCDEN_PF);
     }
 
-    /// Turns off backlight and places the ST7789 controller into low-power `SLPIN` mode.
+    /// Turns off the backlight and places the ST7789 controller into low-power `SLPIN` mode.
     pub fn enter_sleep(&mut self) {
         self.backlight_off();
         self.write_cmd(cmd::DISPOFF);
@@ -184,13 +171,40 @@ impl St7789Lcd {
         self.backlight_on();
     }
 
-    /// Sets the active GRAM write window `[x0..=x1, y0..=y1]` and issues `RAMWR`.
+    /// Opens a GRAM streaming window at `(x, y)` with dimensions `(w, h)` and issues `RAMWR`.
+    ///
+    /// Subsequent [`Self::write_rgb565_row`] calls stream pixels directly into GRAM
+    /// without re-issuing `CASET`/`RASET`/`RAMWR`.
     ///
     /// # Errors
     ///
-    /// Returns [`LcdError::OutOfBounds`] if `x0 > x1`, `y0 > y1`, or the window
-    /// exceeds the current display dimensions.
-    pub fn set_window(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) -> Result<(), LcdError> {
+    /// Returns [`LcdError::OutOfBounds`] if `w == 0`, `h == 0`, or the window extends
+    /// beyond the active display dimensions.
+    pub fn begin_window_stream(&mut self, x: u16, y: u16, w: u16, h: u16) -> Result<(), LcdError> {
+        if w == 0 || h == 0 {
+            return Err(LcdError::OutOfBounds);
+        }
+        let x1 = x.checked_add(w - 1).ok_or(LcdError::OutOfBounds)?;
+        let y1 = y.checked_add(h - 1).ok_or(LcdError::OutOfBounds)?;
+        self.set_window(x, y, x1, y1)
+    }
+
+    /// Streams one scanline of RGB565 pixels into the active GRAM window opened by
+    /// [`Self::begin_window_stream`].
+    #[inline]
+    pub fn write_rgb565_row(&mut self, row: &[u16]) {
+        for &px in row {
+            self.write_pixel_raw(px);
+        }
+    }
+
+    /// Fills the entire display with a solid RGB565 color.
+    pub fn fill_screen(&mut self, rgb565: u16) {
+        <Self as Rgb565Canvas>::fill_rect(self, 0, 0, self.width, self.height, rgb565);
+    }
+
+    /// Sets the active GRAM write window `[x0..=x1, y0..=y1]` and issues `RAMWR`.
+    fn set_window(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) -> Result<(), LcdError> {
         if x0 > x1 || y0 > y1 || x1 >= self.width || y1 >= self.height {
             return Err(LcdError::OutOfBounds);
         }
@@ -211,115 +225,10 @@ impl St7789Lcd {
         Ok(())
     }
 
-    /// Fills a rectangular region with a solid RGB565 color.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LcdError::OutOfBounds`] if the rectangle extends past screen bounds.
-    pub fn fill_rect(
-        &mut self,
-        x: u16,
-        y: u16,
-        width: u16,
-        height: u16,
-        rgb565: u16,
-    ) -> Result<(), LcdError> {
-        if width == 0 || height == 0 {
-            return Ok(());
-        }
-        let x1 = x.checked_add(width - 1).ok_or(LcdError::OutOfBounds)?;
-        let y1 = y.checked_add(height - 1).ok_or(LcdError::OutOfBounds)?;
-
-        self.set_window(x, y, x1, y1)?;
-
-        let hi = (rgb565 >> 8) as u8;
-        let lo = (rgb565 & 0xFF) as u8;
-        let count = u32::from(width) * u32::from(height);
-        for _ in 0..count {
-            self.write_data(hi);
-            self.write_data(lo);
-        }
-        Ok(())
-    }
-
-    /// Fills the entire display with a solid RGB565 color.
-    pub fn fill_screen(&mut self, rgb565: u16) {
-        let _ = self.fill_rect(0, 0, self.width, self.height, rgb565);
-    }
-
-    /// Streams a slice of RGB565 `u16` pixels into a rectangular window.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LcdError::OutOfBounds`] if the window is out of range, or
-    /// [`LcdError::BufferLengthMismatch`] if `pixels.len() != width * height`.
-    pub fn stream_pixels(
-        &mut self,
-        x: u16,
-        y: u16,
-        width: u16,
-        height: u16,
-        pixels: &[u16],
-    ) -> Result<(), LcdError> {
-        let expected = usize::from(width) * usize::from(height);
-        if pixels.len() != expected {
-            return Err(LcdError::BufferLengthMismatch);
-        }
-        if expected == 0 {
-            return Ok(());
-        }
-        let x1 = x.checked_add(width - 1).ok_or(LcdError::OutOfBounds)?;
-        let y1 = y.checked_add(height - 1).ok_or(LcdError::OutOfBounds)?;
-
-        self.set_window(x, y, x1, y1)?;
-        for &px in pixels {
-            self.write_data((px >> 8) as u8);
-            self.write_data((px & 0xFF) as u8);
-        }
-        Ok(())
-    }
-
-    /// Streams big-endian RGB565 bytes directly to FSMC GRAM (fast live-view path).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LcdError::OutOfBounds`] if the window is out of range, or
-    /// [`LcdError::BufferLengthMismatch`] if `bytes.len() != width * height * 2`.
-    pub fn stream_rgb565_bytes(
-        &mut self,
-        x: u16,
-        y: u16,
-        width: u16,
-        height: u16,
-        bytes: &[u8],
-    ) -> Result<(), LcdError> {
-        let expected = usize::from(width) * usize::from(height) * 2;
-        if bytes.len() != expected {
-            return Err(LcdError::BufferLengthMismatch);
-        }
-        if expected == 0 {
-            return Ok(());
-        }
-        let x1 = x.checked_add(width - 1).ok_or(LcdError::OutOfBounds)?;
-        let y1 = y.checked_add(height - 1).ok_or(LcdError::OutOfBounds)?;
-
-        self.set_window(x, y, x1, y1)?;
-        self.write_data_burst(bytes);
-        Ok(())
-    }
-
-    /// Streams raw bytes into the currently active GRAM window without re-issuing `CASET`/`RASET`.
-    #[inline]
-    pub fn write_data_burst(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.write_data(byte);
-        }
-    }
-
     /// Performs a spec-compliant ST7789 hardware reset pulse (`>= 10 ms` low, `>= 120 ms` recovery).
     #[expect(clippy::unused_self, reason = "enforces exclusive LCD reset ownership")]
     fn hardware_reset(&mut self) {
-        // SAFETY: `St7789Lcd` exclusively owns PF5; BSRR writes are atomic.
+        // SAFETY: `LcdFsmc` exclusively owns PF5; BSRR writes are atomic.
         let gpiof = unsafe { &*pac::GPIOF::ptr() };
         board::set_pin_high(gpiof, pins::LCDRST_PF);
         board::delay_ms(5);
@@ -381,13 +290,19 @@ impl St7789Lcd {
     }
 
     #[inline]
+    fn write_pixel_raw(&mut self, rgb565: u16) {
+        self.write_data((rgb565 >> 8) as u8);
+        self.write_data((rgb565 & 0xFF) as u8);
+    }
+
+    #[inline]
     #[expect(
         clippy::unused_self,
         reason = "enforces exclusive FSMC Bank 1 ownership"
     )]
     fn write_cmd(&mut self, command: u8) {
         // SAFETY: `LCD_REG_ADDR` (`0x6000_0000`) is mapped to FSMC Bank 1 NE1 (8-bit SRAM)
-        // which this `St7789Lcd` instance exclusively owns.
+        // which this `LcdFsmc` instance exclusively owns.
         unsafe { ptr::write_volatile(LCD_REG_ADDR as *mut u8, command) };
     }
 
@@ -398,8 +313,70 @@ impl St7789Lcd {
     )]
     fn write_data(&mut self, data: u8) {
         // SAFETY: `LCD_RAM_ADDR` (`0x6000_0400`, `A10 = 1`) is mapped to FSMC Bank 1 NE1
-        // which this `St7789Lcd` instance exclusively owns.
+        // which this `LcdFsmc` instance exclusively owns.
         unsafe { ptr::write_volatile(LCD_RAM_ADDR as *mut u8, data) };
+    }
+}
+
+impl Rgb565Canvas for LcdFsmc {
+    fn fill_rect(&mut self, x: u16, y: u16, w: u16, h: u16, color: u16) {
+        if w == 0 || h == 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let x1 = x.saturating_add(w).min(self.width) - 1;
+        let y1 = y.saturating_add(h).min(self.height) - 1;
+        if self.set_window(x, y, x1, y1).is_err() {
+            return;
+        }
+
+        let hi = (color >> 8) as u8;
+        let lo = (color & 0xFF) as u8;
+        let count = u32::from(x1 - x + 1) * u32::from(y1 - y + 1);
+        for _ in 0..count {
+            self.write_data(hi);
+            self.write_data(lo);
+        }
+    }
+
+    #[inline]
+    fn draw_pixel(&mut self, x: u16, y: u16, color: u16) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        if self.set_window(x, y, x, y).is_ok() {
+            self.write_pixel_raw(color);
+        }
+    }
+
+    fn blit_rgb565(&mut self, x: u16, y: u16, w: u16, h: u16, pixels: &[u16]) {
+        if w == 0 || h == 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let clip_w = x.saturating_add(w).min(self.width) - x;
+        let clip_h = y.saturating_add(h).min(self.height) - y;
+        let src_w = usize::from(w);
+        let copy_w = usize::from(clip_w);
+
+        if self
+            .set_window(x, y, x + clip_w - 1, y + clip_h - 1)
+            .is_err()
+        {
+            return;
+        }
+
+        for row in 0..usize::from(clip_h) {
+            let Some(row_start) = row.checked_mul(src_w) else {
+                break;
+            };
+            let Some(src_row) = pixels.get(row_start..row_start + copy_w) else {
+                if let Some(partial) = pixels.get(row_start..) {
+                    let count = partial.len().min(copy_w);
+                    self.write_rgb565_row(&partial[..count]);
+                }
+                break;
+            };
+            self.write_rgb565_row(src_row);
+        }
     }
 }
 
