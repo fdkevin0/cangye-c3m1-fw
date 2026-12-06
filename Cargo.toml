@@ -2,11 +2,16 @@
 members = [
     "crates/c3m1-core",
     "crates/c3m1-storage",
+    "crates/c3m1-ui",
+    "crates/c3m1-sim",
+    "crates/c3m1-qemu-smoke",
     "firmware",
 ]
 default-members = [
     "crates/c3m1-core",
     "crates/c3m1-storage",
+    "crates/c3m1-ui",
+    "crates/c3m1-sim",
 ]
 resolver = "2"
 
