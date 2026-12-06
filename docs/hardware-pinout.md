@@ -23,9 +23,9 @@ Authoritative hardware reference for the **Cangye C3 Mark I (C3M1) V1.0** 3-PCB 
 
 ## 2. Authoritative Pinout Truth Table
 
-### 2.1 LCD Subsystem (`ZJY200K-IF09`, 2.0" 240×320 IPS, ST7789V2/V3, 8-bit 8080 FSMC Bank 1)
+### 2.1 LCD Subsystem (`ZJY200K-IF09`, 2.0" `320×240` Landscape IPS, ST7789V2/V3, 8-bit 8080 FSMC Bank 1)
 
-`CS` is hardwired to `GND` (always selected); `TE` is NC; `FSMC_A10` (`PG0`) selects command vs. data (`0x6000_0000` = Command/REG, `0x6000_0400` = Data/RAM, byte accesses).
+Native panel matrix is `240×320`; C3M1 mounts the display in **`320×240` Landscape (`MADCTL = 0xA0`, `CASET = 0..319`, `RASET = 0..239`)** with the 22-pin FPC ribbon on the left edge (verified in both production firmware and hardware assembly video). `CS` is hardwired to `GND` (always selected); `TE` is NC; `FSMC_A10` (`PG0`) selects command vs. data (`0x6000_0000` = Command/REG, `0x6000_0400` = Data/RAM, byte accesses).
 
 | Signal | MCU Pin | Mode | Notes |
 |---|---|---|---|
@@ -102,3 +102,10 @@ Verify contact orientation (same-side vs. reverse-side ribbon) before replacing 
 4. **`PF6..PF9` BCD dial pull-downs**: Common `C` uses a single shared 10 kΩ pull-up (`R10`) with no external pull-downs on `PF6..PF9`. Firmware must enable STM32 internal pull-downs (~40 kΩ); note that positions with multiple bits closed (`0x7`, `0xF`) form a parallel divider (~40 kΩ / N against 10 kΩ), leaving valid `VIH` margin on 3.3 V logic when internal pull-downs are active.
 5. **`PD9` (`LED1`) off-state leakage**: Because `LED1` anode sits at ~6.19 V (`VCC5.0`), driving `PD9` push-pull HIGH (`3.3 V`) leaves ~2.9 V across the red LED + 1 kΩ resistor, keeping `LED1` dimly lit and sinking current into the 3.3 V rail. Because `PD9` is a 5 V-tolerant (`FT`) pin, switching `PD9` to **floating input** (`Input::Floating`) cleanly turns the LED off (~4.2–4.3 V at the cathode after forward drop).
 6. **Standby battery drain & charging**: Battery divider `R17`/`R18` (20 kΩ total) sits ahead of power switch `SW4`, drawing ~185–210 µA continuously even when switched off. `TP4056` has no load-sharing power-path MOSFET; avoid operating the camera while charging. USB-C `USB3` ties `CC1` and `CC2` to a single shared 5.1 kΩ resistor (`R20`), which may fail 5 V negotiation with e-marked USB-C-to-C PD cables (use USB-A-to-C if charging fails).
+
+## Related Guides
+
+- [First-Time Hardware Bring-Up Checklist](hardware-bringup-checklist.md)
+- [Flashing & Factory Recovery](flashing-and-recovery.md)
+- [Architecture & Stock Bug Fixes](architecture.md)
+- [Dual-Theme UI Design & Screenshots](ui-themes.md)

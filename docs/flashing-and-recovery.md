@@ -111,3 +111,9 @@ openocd -f interface/stlink.cfg -f target/stm32f1x.cfg \
 
 > [!WARNING]
 > **Do NOT flash firmware built from the vendor archive's `C3M1_Camera/` CubeIDE project.** That source tree targets an ALIENTEK Elite F103 development board and drives `PB7` (`SDOK` card-detect), `PD9` (`LED1`), and `PD10` (FIFO `/WE`) with conflicting pin modes. Use only `C3M1生产烧录.hex` (or your personal Flash dump) for factory recovery.
+
+## Related Guides
+
+- [First-Time Hardware Bring-Up Checklist](hardware-bringup-checklist.md)
+- [Hardware Pinout & Electrical Invariants](hardware-pinout.md)
+- [Architecture & Stock Bug Fixes](architecture.md)

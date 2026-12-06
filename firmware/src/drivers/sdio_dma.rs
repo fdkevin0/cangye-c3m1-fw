@@ -9,8 +9,9 @@
 //! - **Hardware Card Detect (`PB7` / `SDOK`)**: Checked before init and every
 //!   block transfer; missing or hot-removed cards return
 //!   [`SdioError::CardNotPresent`] without hanging or latching permanent failure.
-//! - **`DMA2_Channel4` Transfers**: Eliminates CPU FIFO polling overruns/underruns
-//!   (`RXOVERR`/`TXUNDERR`) even while interrupts remain enabled.
+//! - **`DMA2_Channel4` Transfers**: Supports single-block (`CMD17`/`CMD24`) and
+//!   multi-block (`CMD18`/`CMD25` + `CMD12` stop + `CMD13` ready wait) DMA transfers
+//!   to eliminate CPU FIFO overruns/underruns (`RXOVERR`/`TXUNDERR`).
 
 use core::fmt;
 use core::sync::atomic::{compiler_fence, Ordering};
@@ -27,6 +28,9 @@ const SD_BLOCK_SIZE_U32: u32 = 512;
 /// Number of 32-bit words in one 512-byte SD block.
 const WORDS_PER_BLOCK: usize = SD_BLOCK_SIZE / 4;
 const WORDS_PER_BLOCK_U16: u16 = 128;
+
+/// Maximum blocks transferred in a single `CMD18`/`CMD25` DMA burst (64 * 128 = 8192 words <= `u16::MAX`).
+const MAX_MULTI_BLOCKS: usize = 64;
 
 /// SDIO clock divider during card identification (`>= 178` required at 72 MHz).
 ///
@@ -46,16 +50,20 @@ const _: () = {
         HCLK_HZ / (SDIO_INIT_CLKDIV as u32 + 2) <= 400_000,
         "SDIO card identification clock exceeds 400 kHz"
     );
+    assert!(
+        MAX_MULTI_BLOCKS * WORDS_PER_BLOCK <= u16::MAX as usize,
+        "DMA2 NDTR word count must fit in u16"
+    );
 };
 
-/// Bounded SDIO hardware data timeout (~500 ms at 12 MHz `SDIO_CK` = 6,000,000 clocks).
+/// Bounded SDIO hardware data timeout (~500 ms per burst at 12 MHz `SDIO_CK` = 6,000,000 clocks).
 const SDIO_DATA_TIMEOUT_CLKS: u32 = 6_000_000;
 
 /// Bounded CPU spin limit waiting for a short SD command completion.
 const CMD_WAIT_ITERS: u32 = 200_000;
 
-/// Bounded CPU spin limit waiting for a 512-byte DMA transfer completion.
-const DATA_WAIT_ITERS: u32 = 2_000_000;
+/// Bounded CPU spin limit waiting for a single-block DMA transfer completion.
+const DATA_WAIT_ITERS_PER_BLOCK: u32 = 2_000_000;
 
 /// Maximum `ACMD41` polling attempts during card power-up (~1 s total).
 const ACMD41_MAX_ATTEMPTS: u32 = 1_000;
@@ -80,6 +88,13 @@ enum ResponseType {
     LongNoCrc,
 }
 
+/// DMA transfer direction on `DMA2_Channel4`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DmaDir {
+    FromPeripheral,
+    FromMemory,
+}
+
 /// Card block addressing mode determined from `ACMD41` OCR bit 30 (`CCS`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, defmt::Format)]
 enum CardAddressing {
@@ -94,7 +109,7 @@ enum CardAddressing {
 pub enum SdioError {
     /// No card detected on `PB7` (`SDOK` high) or card removed mid-operation.
     CardNotPresent,
-    /// Card has not been initialized yet (call [`SdioBlockDevice::init_card`]).
+    /// Card has not been initialized yet (call [`SdioDmaBlockDevice::init_card`]).
     NotInitialized,
     /// SDIO command timed out waiting for a response.
     CommandTimeout { cmd: u8 },
@@ -139,7 +154,7 @@ impl fmt::Display for SdioError {
 
 impl core::error::Error for SdioError {}
 
-/// Initialized card metadata cached after [`SdioBlockDevice::init_card`].
+/// Initialized card metadata cached after [`SdioDmaBlockDevice::init_card`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, defmt::Format)]
 struct CardInfo {
     rca: u16,
@@ -148,15 +163,15 @@ struct CardInfo {
 }
 
 /// STM32F103ZET6 4-bit SDIO + `DMA2_Channel4` block device driver.
-pub struct SdioBlockDevice {
+pub struct SdioDmaBlockDevice {
     sdio: pac::SDIO,
     dma2: pac::DMA2,
     card: Option<CardInfo>,
-    /// 32-bit-aligned 512-byte bounce buffer so DMA2 never performs unaligned SRAM accesses.
+    /// 32-bit-aligned 512-byte bounce buffer used for single-block or unaligned transfers.
     dma_buf: [u32; WORDS_PER_BLOCK],
 }
 
-impl SdioBlockDevice {
+impl SdioDmaBlockDevice {
     /// Constructs an uninitialized SDIO + DMA2 driver handle without touching the card.
     ///
     /// Call [`Self::init_card`] when [`Self::is_card_present`] is `true`.
@@ -180,18 +195,14 @@ impl SdioBlockDevice {
         board::is_sd_card_present()
     }
 
-    /// Returns `true` if a card is currently seated and initialized.
-    #[must_use]
-    pub fn is_ready(&self) -> bool {
-        self.is_card_present() && self.card.is_some()
-    }
-
-    /// Clears cached card state (e.g. upon card removal or before re-mount).
+    /// Clears cached card state and shuts down the SDIO clock (e.g. upon card removal).
     pub fn reset_state(&mut self) {
         self.card = None;
         self.disable_dma_channel();
         self.sdio.dctrl.reset();
         self.sdio.clkcr.modify(|_, w| w.clken().clear_bit());
+        // SAFETY: `pwrctrl = 0b00` powers off the SDIO bus per RM0008 §21.8.1.
+        self.sdio.power.write(|w| unsafe { w.pwrctrl().bits(0b00) });
     }
 
     /// Returns the card capacity in 512-byte blocks if initialized, or `0` otherwise.
@@ -204,8 +215,8 @@ impl SdioBlockDevice {
     }
 
     /// Initializes a seated SD/SDHC/SDXC card at `<= 400 kHz` (`CLKDIV = 180`),
-    /// reads CSD capacity, switches to 4-bit bus width, and raises `SDIO_CK` to 12 MHz
-    /// with **`HWFC_EN = 0`** (ES0340 §2.13.1).
+    /// reads CSD v1/v2 capacity, switches to 4-bit bus width, and raises `SDIO_CK` to
+    /// 12 MHz with **`HWFC_EN = 0`** (ES0340 §2.13.1).
     ///
     /// Never latches failure: if called with no card seated, returns
     /// [`SdioError::CardNotPresent`] and remains ready for a subsequent insertion.
@@ -242,8 +253,8 @@ impl SdioBlockDevice {
             Err(err) => return Err(err),
         };
 
-        // ACMD41: SD_SEND_OP_COND (3.2..3.3 V window + HCS if v2.0+)
-        let acmd41_arg: u32 = if is_v2 { 0x4010_0000 } else { 0x0010_0000 };
+        // ACMD41: SD_SEND_OP_COND (3.2..3.4 V window + HCS=1 for SD v2.0+ SDHC/SDXC)
+        let acmd41_arg: u32 = if is_v2 { 0x4030_0000 } else { 0x0030_0000 };
         let mut ocr = 0u32;
         let mut powered_up = false;
         for _ in 0..ACMD41_MAX_ATTEMPTS {
@@ -278,7 +289,7 @@ impl SdioBlockDevice {
             return Err(SdioError::UnsupportedCard);
         }
 
-        // CMD9: SEND_CSD -> compute exact 512-byte block count
+        // CMD9: SEND_CSD -> decode CSD v1.0 / v2.0 512-byte block count
         let _ = self.send_command(9, u32::from(rca) << 16, ResponseType::LongNoCrc)?;
         let csd = [
             self.sdio.respi1.read().bits(),
@@ -289,14 +300,14 @@ impl SdioBlockDevice {
         let num_blocks = parse_csd_num_blocks(csd).ok_or(SdioError::UnsupportedCard)?;
 
         // CMD7: SELECT_CARD
-        let _ = self.send_command(7, u32::from(rca) << 16, ResponseType::ShortCrc)?;
+        check_r1(self.send_command(7, u32::from(rca) << 16, ResponseType::ShortCrc)?)?;
 
         // CMD16: SET_BLOCKLEN = 512 (mandatory for SDSC, accepted by SDHC)
-        let _ = self.send_command(16, SD_BLOCK_SIZE_U32, ResponseType::ShortCrc)?;
+        check_r1(self.send_command(16, SD_BLOCK_SIZE_U32, ResponseType::ShortCrc)?)?;
 
         // Switch card to 4-bit bus width: CMD55(RCA) + ACMD6(2)
-        let _ = self.send_command(55, u32::from(rca) << 16, ResponseType::ShortCrc)?;
-        let _ = self.send_command(6, 2, ResponseType::ShortCrc)?;
+        check_r1(self.send_command(55, u32::from(rca) << 16, ResponseType::ShortCrc)?)?;
+        check_r1(self.send_command(6, 2, ResponseType::ShortCrc)?)?;
 
         // Raise SDIO_CK to 12 MHz, 4-bit wide bus, HWFC_EN = 0 (ES0340 §2.13.1).
         self.configure_clkcr(SDIO_DATA_CLKDIV, BusWidth::FourBit);
@@ -307,72 +318,6 @@ impl SdioBlockDevice {
             num_blocks,
         });
         Ok(num_blocks)
-    }
-
-    /// Reads one or more contiguous 512-byte blocks starting at `start_lba` using `DMA2_Channel4`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SdioError`] on card absence, uninitialized state, invalid buffer length,
-    /// LBA out of range, or SDIO/DMA transfer failure.
-    pub fn read_blocks_slice(&mut self, start_lba: u32, buf: &mut [u8]) -> Result<(), SdioError> {
-        if !self.is_card_present() {
-            self.card = None;
-            return Err(SdioError::CardNotPresent);
-        }
-        let info = self.card.ok_or(SdioError::NotInitialized)?;
-        if buf.is_empty() || !buf.len().is_multiple_of(SD_BLOCK_SIZE) {
-            return Err(SdioError::InvalidTransferBounds);
-        }
-
-        let block_count = u32::try_from(buf.len() / SD_BLOCK_SIZE)
-            .map_err(|_| SdioError::InvalidTransferBounds)?;
-        let end_lba = start_lba
-            .checked_add(block_count)
-            .ok_or(SdioError::InvalidTransferBounds)?;
-        if end_lba > info.num_blocks {
-            return Err(SdioError::InvalidTransferBounds);
-        }
-
-        for (offset, chunk) in buf.chunks_exact_mut(SD_BLOCK_SIZE).enumerate() {
-            let lba =
-                start_lba + u32::try_from(offset).map_err(|_| SdioError::InvalidTransferBounds)?;
-            self.read_single_block_dma(info, lba, chunk)?;
-        }
-        Ok(())
-    }
-
-    /// Writes one or more contiguous 512-byte blocks starting at `start_lba` using `DMA2_Channel4`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SdioError`] on card absence, uninitialized state, invalid buffer length,
-    /// LBA out of range, or SDIO/DMA transfer failure.
-    pub fn write_blocks_slice(&mut self, start_lba: u32, buf: &[u8]) -> Result<(), SdioError> {
-        if !self.is_card_present() {
-            self.card = None;
-            return Err(SdioError::CardNotPresent);
-        }
-        let info = self.card.ok_or(SdioError::NotInitialized)?;
-        if buf.is_empty() || !buf.len().is_multiple_of(SD_BLOCK_SIZE) {
-            return Err(SdioError::InvalidTransferBounds);
-        }
-
-        let block_count = u32::try_from(buf.len() / SD_BLOCK_SIZE)
-            .map_err(|_| SdioError::InvalidTransferBounds)?;
-        let end_lba = start_lba
-            .checked_add(block_count)
-            .ok_or(SdioError::InvalidTransferBounds)?;
-        if end_lba > info.num_blocks {
-            return Err(SdioError::InvalidTransferBounds);
-        }
-
-        for (offset, chunk) in buf.chunks_exact(SD_BLOCK_SIZE).enumerate() {
-            let lba =
-                start_lba + u32::try_from(offset).map_err(|_| SdioError::InvalidTransferBounds)?;
-            self.write_single_block_dma(info, lba, chunk)?;
-        }
-        Ok(())
     }
 
     /// Configures `SDIO->CLKCR` with **`HWFC_EN` unconditionally cleared (`0`)**.
@@ -482,47 +427,25 @@ impl SdioBlockDevice {
         &mut self,
         info: CardInfo,
         lba: u32,
-        dst: &mut [u8],
+        dst: &mut [u8; SD_BLOCK_SIZE],
     ) -> Result<(), SdioError> {
         let addr = card_address(info.addressing, lba)?;
 
         self.clear_data_flags();
         self.sdio.dctrl.reset();
-        self.start_dma_read();
+        let mem_addr = self.dma_buf.as_mut_ptr() as u32;
+        self.start_dma(mem_addr, WORDS_PER_BLOCK_U16, DmaDir::FromPeripheral);
+        self.arm_dpsm(SD_BLOCK_SIZE_U32, DmaDir::FromPeripheral);
 
-        // Configure SDIO DPSM before CMD17 so the FIFO/DMA path is armed before card data arrives.
-        // SAFETY: `SDIO_DATA_TIMEOUT_CLKS` and `SD_BLOCK_SIZE` fit RM0008 §21.8.10-12.
-        self.sdio
-            .dtimer
-            .write(|w| unsafe { w.datatime().bits(SDIO_DATA_TIMEOUT_CLKS) });
-        self.sdio
-            .dlen
-            .write(|w| unsafe { w.datalength().bits(SD_BLOCK_SIZE_U32) });
-        // DBLOCKSIZE = 9 -> 2^9 = 512 bytes, DTDIR = card-to-controller, DMAEN = 1, DTEN = 1.
-        self.sdio.dctrl.write(|w| unsafe {
-            w.dten()
-                .set_bit()
-                .dtdir()
-                .set_bit()
-                .dtmode()
-                .clear_bit()
-                .dmaen()
-                .set_bit()
-                .dblocksize()
-                .bits(9)
-        });
-
-        let cmd_res = self.send_command(17, addr, ResponseType::ShortCrc);
-        if let Err(err) = cmd_res {
+        if let Err(err) = self.send_command(17, addr, ResponseType::ShortCrc) {
             self.abort_data_dma();
             return Err(err);
         }
 
-        let xfer_res = self.wait_data_and_dma();
+        let xfer_res = self.wait_data_and_dma(1);
         self.abort_data_dma();
         xfer_res?;
 
-        // Fence guarantees DMA2 writes into `self.dma_buf` are visible to CPU reads.
         compiler_fence(Ordering::Acquire);
         for (word, out_chunk) in self.dma_buf.iter().zip(dst.chunks_exact_mut(4)) {
             out_chunk.copy_from_slice(&word.to_le_bytes());
@@ -530,42 +453,128 @@ impl SdioBlockDevice {
         Ok(())
     }
 
-    /// Writes a single 512-byte block via `CMD24` + `DMA2_Channel4` (memory-to-peripheral),
-    /// then waits via `CMD13` for the card to finish internal Flash programming.
+    /// Reads 2..=[`MAX_MULTI_BLOCKS`] contiguous 512-byte blocks via `CMD18` + `DMA2_Channel4`
+    /// + `CMD12` (`STOP_TRANSMISSION`) directly into a 4-byte-aligned sector slice.
+    fn read_multi_blocks_dma_aligned(
+        &mut self,
+        info: CardInfo,
+        start_lba: u32,
+        dst: &mut [Sector],
+    ) -> Result<(), SdioError> {
+        let block_count = dst.len();
+        let total_bytes = u32::try_from(block_count * SD_BLOCK_SIZE)
+            .map_err(|_| SdioError::InvalidTransferBounds)?;
+        let total_words = u16::try_from(block_count * WORDS_PER_BLOCK)
+            .map_err(|_| SdioError::InvalidTransferBounds)?;
+        let addr = card_address(info.addressing, start_lba)?;
+
+        self.clear_data_flags();
+        self.sdio.dctrl.reset();
+        let mem_addr = dst.as_mut_ptr() as u32;
+        self.start_dma(mem_addr, total_words, DmaDir::FromPeripheral);
+        self.arm_dpsm(total_bytes, DmaDir::FromPeripheral);
+
+        if let Err(err) = self.send_command(18, addr, ResponseType::ShortCrc) {
+            self.abort_data_dma();
+            return Err(err);
+        }
+
+        let xfer_res = self.wait_data_and_dma(block_count);
+        self.abort_data_dma();
+
+        // Always issue CMD12 (STOP_TRANSMISSION) to return the card to TRAN state.
+        let stop_res = self.send_command(12, 0, ResponseType::ShortCrc);
+        compiler_fence(Ordering::Acquire);
+
+        xfer_res?;
+        check_r1(stop_res?)?;
+        Ok(())
+    }
+
+    /// Writes a single 512-byte block via `CMD24` + `DMA2_Channel4`, then waits via `CMD13`.
     fn write_single_block_dma(
         &mut self,
         info: CardInfo,
         lba: u32,
-        src: &[u8],
+        src: &[u8; SD_BLOCK_SIZE],
     ) -> Result<(), SdioError> {
         let addr = card_address(info.addressing, lba)?;
 
         for (word, in_chunk) in self.dma_buf.iter_mut().zip(src.chunks_exact(4)) {
             *word = u32::from_le_bytes([in_chunk[0], in_chunk[1], in_chunk[2], in_chunk[3]]);
         }
-        // Fence ensures CPU writes to `self.dma_buf` complete before DMA2 reads it.
         compiler_fence(Ordering::Release);
 
         self.clear_data_flags();
         self.sdio.dctrl.reset();
 
-        // Issue CMD24 (WRITE_SINGLE_BLOCK) first, then start DPSM + DMA2_Channel4.
-        self.send_command(24, addr, ResponseType::ShortCrc)?;
+        check_r1(self.send_command(24, addr, ResponseType::ShortCrc)?)?;
 
-        self.start_dma_write();
-        // SAFETY: `SDIO_DATA_TIMEOUT_CLKS` and `SD_BLOCK_SIZE` fit RM0008 §21.8.10-12.
+        let mem_addr = self.dma_buf.as_ptr() as u32;
+        self.start_dma(mem_addr, WORDS_PER_BLOCK_U16, DmaDir::FromMemory);
+        self.arm_dpsm(SD_BLOCK_SIZE_U32, DmaDir::FromMemory);
+
+        let xfer_res = self.wait_data_and_dma(1);
+        self.abort_data_dma();
+        xfer_res?;
+
+        self.wait_card_ready_for_data(info.rca)
+    }
+
+    /// Writes 2..=[`MAX_MULTI_BLOCKS`] contiguous 512-byte blocks via `CMD25` + `DMA2_Channel4`
+    /// followed by `CMD12` (`STOP_TRANSMISSION`) and `CMD13` (`SEND_STATUS` ready wait) directly
+    /// from a 4-byte-aligned sector slice.
+    fn write_multi_blocks_dma_aligned(
+        &mut self,
+        info: CardInfo,
+        start_lba: u32,
+        src: &[Sector],
+    ) -> Result<(), SdioError> {
+        let block_count = src.len();
+        let total_bytes = u32::try_from(block_count * SD_BLOCK_SIZE)
+            .map_err(|_| SdioError::InvalidTransferBounds)?;
+        let total_words = u16::try_from(block_count * WORDS_PER_BLOCK)
+            .map_err(|_| SdioError::InvalidTransferBounds)?;
+        let addr = card_address(info.addressing, start_lba)?;
+
+        compiler_fence(Ordering::Release);
+
+        self.clear_data_flags();
+        self.sdio.dctrl.reset();
+
+        check_r1(self.send_command(25, addr, ResponseType::ShortCrc)?)?;
+
+        let mem_addr = src.as_ptr() as u32;
+        self.start_dma(mem_addr, total_words, DmaDir::FromMemory);
+        self.arm_dpsm(total_bytes, DmaDir::FromMemory);
+
+        let xfer_res = self.wait_data_and_dma(block_count);
+        self.abort_data_dma();
+
+        // Always issue CMD12 (STOP_TRANSMISSION) to terminate multi-block write cleanly.
+        let stop_res = self.send_command(12, 0, ResponseType::ShortCrc);
+        xfer_res?;
+        check_r1(stop_res?)?;
+
+        self.wait_card_ready_for_data(info.rca)
+    }
+
+    /// Arms the SDIO Data Path State Machine (DPSM) for a 512-byte block DMA transfer.
+    fn arm_dpsm(&mut self, total_bytes: u32, dir: DmaDir) {
+        // SAFETY: `SDIO_DATA_TIMEOUT_CLKS`, `total_bytes`, and `dblocksize = 9` (512 B)
+        // fit RM0008 §21.8.10-12.
         self.sdio
             .dtimer
             .write(|w| unsafe { w.datatime().bits(SDIO_DATA_TIMEOUT_CLKS) });
         self.sdio
             .dlen
-            .write(|w| unsafe { w.datalength().bits(SD_BLOCK_SIZE_U32) });
-        // DBLOCKSIZE = 9 -> 512 bytes, DTDIR = controller-to-card, DMAEN = 1, DTEN = 1.
+            .write(|w| unsafe { w.datalength().bits(total_bytes) });
+        let dtdir_from_card = dir == DmaDir::FromPeripheral;
         self.sdio.dctrl.write(|w| unsafe {
             w.dten()
                 .set_bit()
                 .dtdir()
-                .clear_bit()
+                .bit(dtdir_from_card)
                 .dtmode()
                 .clear_bit()
                 .dmaen()
@@ -573,30 +582,23 @@ impl SdioBlockDevice {
                 .dblocksize()
                 .bits(9)
         });
-
-        let xfer_res = self.wait_data_and_dma();
-        self.abort_data_dma();
-        xfer_res?;
-
-        self.wait_card_ready_for_data(info.rca)
     }
 
-    /// Configures and enables `DMA2_Channel4` for a 512-byte SDIO FIFO -> SRAM read.
-    fn start_dma_read(&mut self) {
+    /// Configures and enables `DMA2_Channel4` for a 32-bit SDIO FIFO transfer.
+    fn start_dma(&mut self, mem_addr: u32, word_count: u16, dir: DmaDir) {
         self.disable_dma_channel();
         self.dma2.ifcr.write(|w| w.cgif4().clear());
 
         let fifo_addr = self.sdio.fifo.as_ptr() as u32;
-        let mem_addr = self.dma_buf.as_mut_ptr() as u32;
-
         let ch = &self.dma2.ch4;
-        // SAFETY: `fifo_addr` is `SDIO->FIFO` and `mem_addr` is 32-bit aligned `self.dma_buf`
-        // of length `WORDS_PER_BLOCK` (128) words; DMA is stopped before returning.
+        // SAFETY: `fifo_addr` is `SDIO->FIFO` and `mem_addr` is verified 32-bit aligned with at
+        // least `word_count` 32-bit words; DMA is always disabled before the caller buffer returns.
         ch.par.write(|w| unsafe { w.pa().bits(fifo_addr) });
         ch.mar.write(|w| unsafe { w.ma().bits(mem_addr) });
-        ch.ndtr.write(|w| w.ndt().bits(WORDS_PER_BLOCK_U16));
+        ch.ndtr.write(|w| w.ndt().bits(word_count));
         ch.cr.write(|w| {
-            w.mem2mem()
+            let w = w
+                .mem2mem()
                 .disabled()
                 .pl()
                 .very_high()
@@ -609,56 +611,23 @@ impl SdioBlockDevice {
                 .pinc()
                 .disabled()
                 .circ()
-                .disabled()
-                .dir()
-                .from_peripheral()
-                .en()
-                .enabled()
-        });
-    }
-
-    /// Configures and enables `DMA2_Channel4` for a 512-byte SRAM -> SDIO FIFO write.
-    fn start_dma_write(&mut self) {
-        self.disable_dma_channel();
-        self.dma2.ifcr.write(|w| w.cgif4().clear());
-
-        let fifo_addr = self.sdio.fifo.as_ptr() as u32;
-        let mem_addr = self.dma_buf.as_ptr() as u32;
-
-        let ch = &self.dma2.ch4;
-        // SAFETY: `fifo_addr` is `SDIO->FIFO` and `mem_addr` is 32-bit aligned `self.dma_buf`
-        // of length `WORDS_PER_BLOCK` (128) words; DMA is stopped before returning.
-        ch.par.write(|w| unsafe { w.pa().bits(fifo_addr) });
-        ch.mar.write(|w| unsafe { w.ma().bits(mem_addr) });
-        ch.ndtr.write(|w| w.ndt().bits(WORDS_PER_BLOCK_U16));
-        ch.cr.write(|w| {
-            w.mem2mem()
-                .disabled()
-                .pl()
-                .very_high()
-                .msize()
-                .bits32()
-                .psize()
-                .bits32()
-                .minc()
-                .enabled()
-                .pinc()
-                .disabled()
-                .circ()
-                .disabled()
-                .dir()
-                .from_memory()
-                .en()
-                .enabled()
+                .disabled();
+            match dir {
+                DmaDir::FromPeripheral => w.dir().from_peripheral().en().enabled(),
+                DmaDir::FromMemory => w.dir().from_memory().en().enabled(),
+            }
         });
     }
 
     /// Waits with bounded timeout for both SDIO `DATAEND` and `DMA2_Channel4` `TCIF4`.
-    fn wait_data_and_dma(&self) -> Result<(), SdioError> {
+    fn wait_data_and_dma(&self, blocks: usize) -> Result<(), SdioError> {
+        let max_iters = u32::try_from(blocks)
+            .unwrap_or(1)
+            .saturating_mul(DATA_WAIT_ITERS_PER_BLOCK);
         let mut data_done = false;
         let mut dma_done = false;
 
-        for _ in 0..DATA_WAIT_ITERS {
+        for _ in 0..max_iters {
             let sta = self.sdio.sta.read();
             if sta.dcrcfail().bit_is_set()
                 || sta.dtimeout().bit_is_set()
@@ -670,7 +639,7 @@ impl SdioBlockDevice {
                     sdio_sta: sta.bits(),
                 });
             }
-            if sta.dataend().bit_is_set() || sta.dbckend().bit_is_set() {
+            if sta.dataend().bit_is_set() {
                 data_done = true;
             }
 
@@ -707,11 +676,7 @@ impl SdioBlockDevice {
             }
             let r1 = self.send_command(13, u32::from(rca) << 16, ResponseType::ShortCrc)?;
             last_status = r1;
-
-            // Check R1 error bits (bits 19..31).
-            if (r1 & 0xFFF8_0000) != 0 {
-                return Err(SdioError::CardBusyOrError { status: r1 });
-            }
+            check_r1(r1)?;
 
             let current_state = (r1 >> 9) & 0x0F;
             let ready_for_data = (r1 & (1 << 8)) != 0;
@@ -772,7 +737,7 @@ impl SdioBlockDevice {
     }
 }
 
-impl BlockDevice for SdioBlockDevice {
+impl BlockDevice for SdioDmaBlockDevice {
     type Error = SdioError;
 
     fn read_blocks(
@@ -781,35 +746,22 @@ impl BlockDevice for SdioBlockDevice {
         dst: &mut [Sector],
     ) -> Result<(), StorageError<Self::Error>> {
         let info = self.ensure_initialized()?;
-        let count = u32::try_from(dst.len()).map_err(|_| StorageError::OutOfBounds {
-            lba: start_lba,
-            count: u32::MAX,
-            total_blocks: info.num_blocks,
-        })?;
-        let end_lba = start_lba
-            .checked_add(count)
-            .ok_or(StorageError::OutOfBounds {
-                lba: start_lba,
-                count,
-                total_blocks: info.num_blocks,
-            })?;
-        if end_lba > info.num_blocks {
-            return Err(StorageError::OutOfBounds {
-                lba: start_lba,
-                count,
-                total_blocks: info.num_blocks,
-            });
-        }
+        validate_lba_range(start_lba, dst.len(), info.num_blocks)?;
 
-        for (offset, sector) in dst.iter_mut().enumerate() {
-            let lba = start_lba
-                + u32::try_from(offset).map_err(|_| StorageError::OutOfBounds {
-                    lba: start_lba,
-                    count,
-                    total_blocks: info.num_blocks,
-                })?;
-            self.read_single_block_dma(info, lba, sector)
-                .map_err(map_sdio_error)?;
+        let mut lba = start_lba;
+        for chunk in dst.chunks_mut(MAX_MULTI_BLOCKS) {
+            let aligned = (chunk.as_ptr() as usize).is_multiple_of(4);
+            if chunk.len() > 1 && aligned {
+                self.read_multi_blocks_dma_aligned(info, lba, chunk)
+                    .map_err(map_sdio_error)?;
+                lba += u32::try_from(chunk.len()).unwrap_or(0);
+            } else {
+                for sector in chunk {
+                    self.read_single_block_dma(info, lba, sector)
+                        .map_err(map_sdio_error)?;
+                    lba += 1;
+                }
+            }
         }
         Ok(())
     }
@@ -820,35 +772,22 @@ impl BlockDevice for SdioBlockDevice {
         src: &[Sector],
     ) -> Result<(), StorageError<Self::Error>> {
         let info = self.ensure_initialized()?;
-        let count = u32::try_from(src.len()).map_err(|_| StorageError::OutOfBounds {
-            lba: start_lba,
-            count: u32::MAX,
-            total_blocks: info.num_blocks,
-        })?;
-        let end_lba = start_lba
-            .checked_add(count)
-            .ok_or(StorageError::OutOfBounds {
-                lba: start_lba,
-                count,
-                total_blocks: info.num_blocks,
-            })?;
-        if end_lba > info.num_blocks {
-            return Err(StorageError::OutOfBounds {
-                lba: start_lba,
-                count,
-                total_blocks: info.num_blocks,
-            });
-        }
+        validate_lba_range(start_lba, src.len(), info.num_blocks)?;
 
-        for (offset, sector) in src.iter().enumerate() {
-            let lba = start_lba
-                + u32::try_from(offset).map_err(|_| StorageError::OutOfBounds {
-                    lba: start_lba,
-                    count,
-                    total_blocks: info.num_blocks,
-                })?;
-            self.write_single_block_dma(info, lba, sector)
-                .map_err(map_sdio_error)?;
+        let mut lba = start_lba;
+        for chunk in src.chunks(MAX_MULTI_BLOCKS) {
+            let aligned = (chunk.as_ptr() as usize).is_multiple_of(4);
+            if chunk.len() > 1 && aligned {
+                self.write_multi_blocks_dma_aligned(info, lba, chunk)
+                    .map_err(map_sdio_error)?;
+                lba += u32::try_from(chunk.len()).unwrap_or(0);
+            } else {
+                for sector in chunk {
+                    self.write_single_block_dma(info, lba, sector)
+                        .map_err(map_sdio_error)?;
+                    lba += 1;
+                }
+            }
         }
         Ok(())
     }
@@ -859,7 +798,43 @@ impl BlockDevice for SdioBlockDevice {
     }
 
     fn is_card_present(&self) -> bool {
-        SdioBlockDevice::is_card_present(self)
+        SdioDmaBlockDevice::is_card_present(self)
+    }
+}
+
+fn validate_lba_range(
+    start_lba: u32,
+    sector_count: usize,
+    total_blocks: u32,
+) -> Result<(), StorageError<SdioError>> {
+    let count = u32::try_from(sector_count).map_err(|_| StorageError::OutOfBounds {
+        lba: start_lba,
+        count: u32::MAX,
+        total_blocks,
+    })?;
+    let end_lba = start_lba
+        .checked_add(count)
+        .ok_or(StorageError::OutOfBounds {
+            lba: start_lba,
+            count,
+            total_blocks,
+        })?;
+    if end_lba > total_blocks {
+        return Err(StorageError::OutOfBounds {
+            lba: start_lba,
+            count,
+            total_blocks,
+        });
+    }
+    Ok(())
+}
+
+/// Checks R1 error status bits (`bits 19..=31`).
+const fn check_r1(r1: u32) -> Result<(), SdioError> {
+    if (r1 & 0xFFF8_0000) != 0 {
+        Err(SdioError::CardBusyOrError { status: r1 })
+    } else {
+        Ok(())
     }
 }
 
