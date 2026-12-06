@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: thumbv7m-none-eabi
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (host crates)
+        run: cargo clippy --workspace --exclude cangye-c3m1-fw --all-targets -- -D warnings
+
+      - name: Test (host crates)
+        run: cargo test --workspace --exclude cangye-c3m1-fw
+
+      - name: Cross-compile firmware (STM32F103ZET6)
+        run: cargo check -p cangye-c3m1-fw --target thumbv7m-none-eabi
+
+      - name: Clippy firmware (STM32F103ZET6)
+        run: cargo clippy -p cangye-c3m1-fw --target thumbv7m-none-eabi -- -D warnings
+
+      - name: Build release firmware (STM32F103ZET6)
+        run: cargo build -p cangye-c3m1-fw --target thumbv7m-none-eabi --release

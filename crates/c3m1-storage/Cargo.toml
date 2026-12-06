@@ -1,0 +1,27 @@
+[package]
+name = "c3m1-storage"
+description = "Pluggable no_std block-device and filesystem storage abstractions for the Cangye C3 Mark I (C3M1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["storage-pure-rust"]
+storage-pure-rust = ["dep:embedded-sdmmc"]
+storage-fatfs = []
+test-util = []
+
+[dependencies]
+c3m1-core = { path = "../c3m1-core" }
+embedded-sdmmc = { version = "0.10", default-features = false, optional = true }
+
+[build-dependencies]
+cc = "1.2"
+
+[dev-dependencies]
+c3m1-storage = { path = ".", features = ["test-util"] }
+
+[lints]
+workspace = true

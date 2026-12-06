@@ -1,0 +1,25 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+
+# Embedded debug / flashing artifacts
+.probe-rs/
+*.elf
+*.bin
+*.hex
+*.map
+*.srec
+*.log
+openocd.cfg.local
+
+# Optional user-supplied third-party FatFs C sources (never committed)
+vendor/fatfs/
+
+# Editor / OS clutter
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

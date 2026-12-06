@@ -1,0 +1,6 @@
+[target.thumbv7m-none-eabi]
+runner = "probe-rs run --chip STM32F103ZE"
+rustflags = [
+    "-C", "link-arg=-Tlink.x",
+    "-C", "link-arg=-Tdefmt.x",
+]

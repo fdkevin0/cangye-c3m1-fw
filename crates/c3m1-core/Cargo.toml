@@ -1,0 +1,11 @@
+[package]
+name = "c3m1-core"
+description = "Hardware-independent no_std camera logic for the Cangye C3 Mark I (C3M1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

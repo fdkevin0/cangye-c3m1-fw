@@ -1,0 +1,19 @@
+name: Feature request
+description: Propose a new firmware capability, driver improvement, or storage enhancement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the user-facing or hardware limitation you are trying to address.
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Suggested solution and alternatives
+      description: Outline your proposed design, relevant C3M1 hardware constraints, and alternatives considered.
+    validations:
+      required: true

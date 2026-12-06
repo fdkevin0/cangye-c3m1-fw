@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a firmware, storage, DNG, or hardware-compatibility defect
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Before submitting:**
+        - Do **not** attach proprietary stock firmware binaries, raw SD card dumps, private images, credentials, or tokens.
+        - Report security or electrical-safety vulnerabilities privately via the **Security** tab instead of a public issue.
+
+  - type: input
+    id: version
+    attributes:
+      label: Firmware version / commit SHA
+      description: Output of `git rev-parse --short HEAD` or release tag
+      placeholder: e.g. v0.1.0 or a1b2c3d
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware and SD card setup
+      description: C3M1 PCB revision (if known), SD card capacity/filesystem (FAT32/exFAT), debug probe (ST-Link/CMSIS-DAP/J-Link)
+      placeholder: e.g. C3M1 V1.0, 32GB SanDisk FAT32, ST-Link V2
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Exact steps to reproduce the issue
+      placeholder: |
+        1. Flash firmware with ...
+        2. Insert SD card ...
+        3. Press shutter ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs. actual behavior
+      description: Describe what you expected to happen and what actually happened
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or DNG metadata (optional)
+      description: Paste sanitized `probe-rs` / `defmt` output or `exiftool` dump
+      render: text
+    validations:
+      required: false

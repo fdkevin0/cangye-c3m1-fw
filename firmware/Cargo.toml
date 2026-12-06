@@ -1,0 +1,34 @@
+[package]
+name = "cangye-c3m1-fw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Clean-room STM32F103ZET6 embedded firmware for the Cangye C3 Mark I (C3M1) retro digital camera"
+publish = false
+
+[features]
+default = ["storage-pure-rust"]
+storage-pure-rust = ["c3m1-storage/storage-pure-rust"]
+storage-fatfs = ["c3m1-storage/storage-fatfs"]
+
+[dependencies]
+c3m1-core = { path = "../crates/c3m1-core" }
+c3m1-storage = { path = "../crates/c3m1-storage", default-features = false }
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+defmt = "1"
+defmt-rtt = "1"
+panic-probe = { version = "1", features = ["print-defmt"] }
+rtic = { version = "2", features = ["thumbv7-backend"] }
+stm32f1 = { version = "0.15", features = ["stm32f103", "rt"] }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "cangye-c3m1-fw"
+path = "src/main.rs"
+test = false
+bench = false
