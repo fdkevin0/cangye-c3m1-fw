@@ -37,10 +37,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (host crates)
-        run: cargo clippy --workspace --exclude cangye-c3m1-fw --all-targets -- -D warnings
+        run: cargo clippy --workspace --exclude cangye-c3m1-fw --exclude c3m1-qemu-smoke --all-targets -- -D warnings
 
       - name: Test (host crates)
-        run: cargo test --workspace --exclude cangye-c3m1-fw
+        run: cargo test --workspace --exclude cangye-c3m1-fw --exclude c3m1-qemu-smoke
+
+      - name: Run headless simulator E2E DNG capture
+        run: cargo run --locked -p c3m1-sim -- capture-e2e --out /tmp/c3m1_e2e.dng
 
       - name: Cross-compile firmware (STM32F103ZET6)
         run: cargo check -p cangye-c3m1-fw --target thumbv7m-none-eabi
@@ -50,3 +53,19 @@ jobs:
 
       - name: Build release firmware (STM32F103ZET6)
         run: cargo build -p cangye-c3m1-fw --target thumbv7m-none-eabi --release
+
+      - name: Install QEMU ARM emulator
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm
+
+      - name: Clippy Cortex-M3 QEMU smoke test
+        run: cargo clippy -p c3m1-qemu-smoke --target thumbv7m-none-eabi -- -D warnings
+
+      - name: Build & run Cortex-M3 QEMU semihosting smoke test
+        run: |
+          cargo build -p c3m1-qemu-smoke --target thumbv7m-none-eabi --release
+          timeout 30 qemu-system-arm \
+            -cpu cortex-m3 \
+            -machine lm3s6965evb \
+            -nographic \
+            -semihosting-config enable=on,target=native \
+            -kernel target/thumbv7m-none-eabi/release/c3m1-qemu-smoke

@@ -1,0 +1,30 @@
+[package]
+name = "c3m1-qemu-smoke"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/fdkevin0/cangye-c3m1-fw"
+rust-version = "1.87"
+description = "Zero-peripheral Cortex-M3 QEMU semihosting smoke test for c3m1-core"
+publish = false
+
+[dependencies]
+c3m1-core = { path = "../c3m1-core" }
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+cortex-m-semihosting = "0.5"
+panic-semihosting = { version = "0.6", features = ["exit"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+
+[[bin]]
+name = "c3m1-qemu-smoke"
+path = "src/main.rs"
+test = false
+bench = false
