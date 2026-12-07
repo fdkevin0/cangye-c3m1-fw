@@ -4,34 +4,14 @@ use crate::palette::rangefinder::CRIMSON;
 
 /// Highlights high-contrast focus edges along one RGB565 scanline in [`CRIMSON`].
 ///
-/// Uses a zero-allocation, integer-only BT.601 luminance 4-neighbor gradient estimator so
-/// the same row filter runs both scanline-by-scanline on STM32F103 and on full frames in
-/// the desktop simulator.
-///
-/// Border pixels (`col == 0` and `col == len - 1`) are copied unchanged. If the four slices
-/// differ in length, processing stops at the shortest slice length without panicking.
-/// When `threshold == 0`, only pixels with a non-zero luminance gradient are highlighted.
+/// Uses a zero-allocation, integer-only BT.601 luminance 4-neighbor gradient estimator.
+/// Border pixels (`col == 0` and `col == len - 1`) are copied unchanged.
 pub fn apply_focus_peaking_row(
     prev_row: &[u16],
     curr_row: &[u16],
     next_row: &[u16],
     out_row: &mut [u16],
     threshold: u16,
-) {
-    apply_focus_peaking_row_color(prev_row, curr_row, next_row, out_row, threshold, CRIMSON);
-}
-
-/// Highlights high-contrast focus edges along one RGB565 scanline using `highlight_color`.
-///
-/// Behaves identically to [`apply_focus_peaking_row`] while allowing callers to select
-/// a custom RGB565 focus-peaking accent color.
-pub fn apply_focus_peaking_row_color(
-    prev_row: &[u16],
-    curr_row: &[u16],
-    next_row: &[u16],
-    out_row: &mut [u16],
-    threshold: u16,
-    highlight_color: u16,
 ) {
     let len = prev_row
         .len()
@@ -51,25 +31,21 @@ pub fn apply_focus_peaking_row_color(
         return;
     }
 
-    let min_grad = u16::max(threshold, 1);
+    let min_grad = threshold.max(1);
     let mut luma_left = rgb565_luma(curr_row[0]);
     let mut luma_curr = rgb565_luma(curr_row[1]);
 
     for col in 1..(len - 1) {
         let luma_right = rgb565_luma(curr_row[col + 1]);
-        let luma_up = rgb565_luma(prev_row[col]);
-        let luma_down = rgb565_luma(next_row[col]);
-
         let gx = luma_curr
             .abs_diff(luma_left)
             .max(luma_curr.abs_diff(luma_right));
         let gy = luma_curr
-            .abs_diff(luma_up)
-            .max(luma_curr.abs_diff(luma_down));
-        let gradient = gx + gy;
+            .abs_diff(rgb565_luma(prev_row[col]))
+            .max(luma_curr.abs_diff(rgb565_luma(next_row[col])));
 
-        out_row[col] = if gradient >= min_grad {
-            highlight_color
+        out_row[col] = if gx + gy >= min_grad {
+            CRIMSON
         } else {
             curr_row[col]
         };
@@ -79,7 +55,6 @@ pub fn apply_focus_peaking_row_color(
     }
 }
 
-/// Approximates BT.601 luminance (`0..=255`) from an RGB565 pixel using integer math only.
 #[inline]
 const fn rgb565_luma(pixel: u16) -> u16 {
     let r5 = (pixel >> 11) & 0x1F;
@@ -94,7 +69,7 @@ const fn rgb565_luma(pixel: u16) -> u16 {
     let weighted = 77 * (r8 as u32) + 150 * (g8 as u32) + 29 * (b8 as u32);
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "weighted <= 255 * 256 so (weighted >> 8) <= 255, which fits in u16"
+        reason = "weighted <= 255 * 256 so (weighted >> 8) <= 255, fitting in u16"
     )]
     {
         (weighted >> 8) as u16

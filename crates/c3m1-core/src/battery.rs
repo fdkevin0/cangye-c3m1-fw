@@ -1,53 +1,34 @@
-//! Pure-integer battery voltage conversion, Li-ion `SoC` estimation, and threshold helpers.
+//! Pure-integer battery voltage conversion, Li-ion `SoC` estimation, and hysteresis filtering.
 //!
-//! C3M1 routes `VBAT` through an equal 1:2 resistive divider (`R17`/`R18`) into
-//! `ADC1_IN1` (`PA1`) on the STM32F103 (`12-bit`, `0..=4095`). Ratiometric
-//! compensation against the internal `1.20 V` bandgap (`VREFINT`, `ADC1_IN17`)
-//! cancels `AMS1117-3.3` LDO tolerance drift without touching floating point
-//! (`__aeabi_f*` / `__aeabi_d*`).
-//!
-//! [`BatteryEstimator`] layers 5-sample median spike rejection, `alpha = 1/8`
-//! integer IIR smoothing, a 12-point `~0.35C` under-load 1S Li-ion `SoC` curve,
-//! Schmitt-trigger level hysteresis, and a monotonic discharge guard with
-//! USB-C charge-rise exemption.
+//! Compensates `PA1` (`ADC1_IN1`, 1:2 `VBAT` divider) against the internal `1.20 V`
+//! bandgap (`VREFINT`) without soft-float (`__aeabi_f*`/`__aeabi_d*`).
 
-/// Maximum 12-bit STM32F103 ADC output code.
+/// Maximum 12-bit STM32F103 ADC code.
 pub const ADC_MAX_12BIT: u16 = 4095;
-
-/// Nominal reference voltage in millivolts (`3.3 V`) when `VREFINT` is unavailable.
+/// Nominal `VDDA` reference voltage in millivolts (`3.3 V`).
 pub const ADC_VREF_MV: u32 = 3300;
-
-/// Full-scale battery voltage in millivolts across the 1:2 divider (`3300 mV * 2`).
+/// Full-scale battery voltage across the 1:2 resistive divider (`6600 mV`).
 pub const BATTERY_FULL_SCALE_MV: u32 = ADC_VREF_MV * 2;
-
-/// Nominal STM32F103 internal bandgap reference voltage in millivolts (`1.20 V`).
+/// Nominal STM32F103 internal bandgap voltage in millivolts (`1.20 V`).
 pub const VREFINT_NOMINAL_MV: u32 = 1200;
-
-/// Minimum plausible 12-bit `VREFINT` ADC code (rejects shorted or unpowered reference).
+/// Minimum plausible 12-bit `VREFINT` ADC code.
 pub const VREFINT_MIN_RAW: u16 = 800;
-
-/// Maximum plausible 12-bit `VREFINT` ADC code (rejects collapsed `VDDA` or open circuit).
+/// Maximum plausible 12-bit `VREFINT` ADC code.
 pub const VREFINT_MAX_RAW: u16 = 2200;
-
-/// Default low-battery warning threshold in millivolts (`3.40 V`).
+/// Low-battery warning entry threshold (`3.40 V`).
 pub const DEFAULT_LOW_BATTERY_MV: u16 = 3400;
-
-/// Hysteresis recovery threshold from [`BatteryLevel::Low`] back to [`BatteryLevel::Normal`] (`3.50 V`).
+/// Recovery threshold from `Low` to `Normal` (`3.50 V`).
 pub const DEFAULT_LOW_RECOVERY_MV: u16 = 3500;
-
-/// Default critical-battery shutdown threshold in millivolts (`3.25 V`).
+/// Critical-battery shutdown entry threshold (`3.25 V`).
 pub const DEFAULT_CRITICAL_BATTERY_MV: u16 = 3250;
-
-/// Hysteresis recovery threshold from [`BatteryLevel::Critical`] back to [`BatteryLevel::Low`] (`3.35 V`).
+/// Recovery threshold from `Critical` to `Low` (`3.35 V`).
 pub const DEFAULT_CRITICAL_RECOVERY_MV: u16 = 3350;
-
-/// Sustained voltage rise above the low-water anchor that unlocks upward `SoC` updates (`+80 mV`).
+/// Voltage rise above low-water anchor that unlocks upward `SoC` updates (`+80 mV`).
 pub const CHARGE_RISE_UNLOCK_DELTA_MV: u16 = 80;
-
-/// High-voltage threshold that always unlocks upward `SoC` updates during charging (`4.15 V`).
+/// High-voltage threshold that always unlocks upward `SoC` updates (`4.15 V`).
 pub const CHARGE_UNLOCK_MV: u16 = 4150;
 
-/// 12-point `~0.35C` under-load 1S Li-ion discharge curve for C3M1 (~350 mA load).
+// 12-point ~0.35C under-load 1S Li-ion discharge curve (~350 mA boost load).
 const SOC_CURVE: [(u16, u8); 12] = [
     (4120, 100),
     (4020, 90),
@@ -66,76 +47,55 @@ const SOC_CURVE: [(u16, u8); 12] = [
 /// Coarse battery health classification for UI warnings and write protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BatteryLevel {
-    /// Battery voltage is critically low; avoid flash/SD writes and enter sleep.
     Critical,
-    /// Battery voltage is below [`DEFAULT_LOW_BATTERY_MV`]; display low-battery warning.
     Low,
-    /// Battery voltage is healthy for normal operation.
     Normal,
 }
 
 /// Filtered battery telemetry snapshot produced by [`BatteryEstimator`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BatteryReading {
-    /// IIR-smoothed battery voltage in millivolts.
     pub voltage_mv: u16,
-    /// Estimated state of charge in percent (`0..=100`).
     pub soc_percent: u8,
-    /// Hysteresis-qualified battery health level.
     pub level: BatteryLevel,
 }
 
-/// Converts a 12-bit `ADC1_IN1` reading into battery voltage in rounded millivolts.
-///
-/// Assumes nominal `VDDA = 3300 mV` across the 1:2 resistive divider.
-/// Inputs above [`ADC_MAX_12BIT`] (`4095`) are clamped to `4095` (`6600 mV`).
+/// Converts a 12-bit `ADC1_IN1` code into battery millivolts assuming nominal `3.3 V` `VDDA`.
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped <= 4095 -> <= 6600"
+)]
 pub const fn adc_to_mv(raw_adc: u16) -> u16 {
     let clamped = if raw_adc > ADC_MAX_12BIT {
         ADC_MAX_12BIT
     } else {
         raw_adc
-    };
-    let scaled = (clamped as u32) * BATTERY_FULL_SCALE_MV;
-    let rounded = (scaled + (ADC_MAX_12BIT as u32) / 2) / (ADC_MAX_12BIT as u32);
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "clamped <= 4095 so rounded <= 6600, which fits in u16"
-    )]
-    {
-        rounded as u16
-    }
+    } as u32;
+    ((clamped * BATTERY_FULL_SCALE_MV + (ADC_MAX_12BIT as u32) / 2) / (ADC_MAX_12BIT as u32)) as u16
 }
 
-/// Converts a 12-bit `ADC1_IN1` reading into battery millivolts using ratiometric `VREFINT`.
-///
-/// Computes `round(raw_adc * 2 * 1200 / raw_vrefint)`, canceling `AMS1117-3.3` LDO
-/// supply drift. Returns `None` when `raw_vrefint` falls outside the plausible
-/// `800..=2200` range so callers can fall back to [`adc_to_mv`].
+/// Converts a 12-bit `ADC1_IN1` code to battery millivolts via ratiometric `VREFINT`, returning
+/// `None` if `raw_vrefint` falls outside `800..=2200`.
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped <= 4095, vref >= 800 -> <= 12285"
+)]
 pub const fn adc_to_mv_vrefint(raw_adc: u16, raw_vrefint: u16) -> Option<u16> {
     if raw_vrefint < VREFINT_MIN_RAW || raw_vrefint > VREFINT_MAX_RAW {
         return None;
     }
-
-    let clamped_bat = if raw_adc > ADC_MAX_12BIT {
+    let clamped = if raw_adc > ADC_MAX_12BIT {
         ADC_MAX_12BIT
     } else {
         raw_adc
-    };
-    let numerator = (clamped_bat as u32) * 2 * VREFINT_NOMINAL_MV;
+    } as u32;
     let denom = raw_vrefint as u32;
-    let rounded = (numerator + denom / 2) / denom;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "clamped_bat <= 4095 and raw_vrefint >= 800 so rounded <= 12285, fitting in u16"
-    )]
-    {
-        Some(rounded as u16)
-    }
+    Some(((clamped * 2 * VREFINT_NOMINAL_MV + denom / 2) / denom) as u16)
 }
 
-/// Returns the median of 5 `u16` samples without heap allocation for ADC spike rejection.
+/// Returns the median of 5 `u16` ADC samples for spike rejection.
 #[must_use]
 pub const fn median5(mut samples: [u16; 5]) -> u16 {
     let mut i = 1;
@@ -152,31 +112,9 @@ pub const fn median5(mut samples: [u16; 5]) -> u16 {
     samples[2]
 }
 
-/// Averages a slice of 12-bit ADC readings with integer rounding.
-///
-/// Returns `None` if `samples` is empty. Readings above `4095` are clamped prior to averaging.
+/// Maps under-load 1S Li-ion battery millivolts to state of charge (`0..=100`).
 #[must_use]
-pub fn average_adc_samples(samples: &[u16]) -> Option<u16> {
-    if samples.is_empty() {
-        return None;
-    }
-
-    let mut sum: u32 = 0;
-    for &sample in samples {
-        let clamped = sample.min(ADC_MAX_12BIT);
-        sum = sum.saturating_add(u32::from(clamped));
-    }
-
-    let count = u32::try_from(samples.len()).ok()?;
-    let rounded = (sum + count / 2) / count;
-    u16::try_from(rounded).ok()
-}
-
-/// Maps under-load 1S Li-ion battery voltage in millivolts to state of charge (`0..=100`).
-///
-/// Uses rounded integer piecewise-linear interpolation over a 12-point `~0.35C`
-/// discharge curve tuned for C3M1's ~350 mA boost load, clamped at `0..=100`.
-#[must_use]
+#[expect(clippy::cast_possible_truncation, reason = "delta <= dsoc <= 10")]
 pub const fn voltage_mv_to_soc_percent(voltage_mv: u16) -> u8 {
     if voltage_mv >= SOC_CURVE[0].0 {
         return SOC_CURVE[0].1;
@@ -185,7 +123,6 @@ pub const fn voltage_mv_to_soc_percent(voltage_mv: u16) -> u8 {
     if voltage_mv <= SOC_CURVE[last].0 {
         return SOC_CURVE[last].1;
     }
-
     let mut i = 0;
     while i < last {
         let (v_hi, soc_hi) = SOC_CURVE[i];
@@ -193,27 +130,14 @@ pub const fn voltage_mv_to_soc_percent(voltage_mv: u16) -> u8 {
         if voltage_mv >= v_lo {
             let dv = (v_hi - v_lo) as u32;
             let dsoc = (soc_hi - soc_lo) as u32;
-            let offset = (voltage_mv - v_lo) as u32;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "offset <= dv so interpolated delta <= dsoc <= 10, fitting in u8"
-            )]
-            let delta = ((offset * dsoc + dv / 2) / dv) as u8;
-            return soc_lo + delta;
+            return soc_lo + (((voltage_mv - v_lo) as u32 * dsoc + dv / 2) / dv) as u8;
         }
         i += 1;
     }
-
     0
 }
 
-/// Returns `true` when `voltage_mv` is at or below `threshold_mv`.
-#[must_use]
-pub const fn is_low_battery(voltage_mv: u16, threshold_mv: u16) -> bool {
-    voltage_mv <= threshold_mv
-}
-
-/// Classifies battery voltage against the default C3M1 Li-ion thresholds.
+/// Classifies battery voltage against default C3M1 Li-ion thresholds.
 #[must_use]
 pub const fn classify_battery(voltage_mv: u16) -> BatteryLevel {
     if voltage_mv <= DEFAULT_CRITICAL_BATTERY_MV {
@@ -225,34 +149,21 @@ pub const fn classify_battery(voltage_mv: u16) -> BatteryLevel {
     }
 }
 
-/// Splits millivolts into `(whole_volts, hundredths)` rounded to the nearest `0.01 V`.
-///
-/// For example, `3746 mV` splits into `(3, 75)` (`3.75V`) rather than truncating to `3.74V`.
+/// Splits millivolts into `(whole_volts, hundredths)` rounded to nearest `0.01 V`.
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "voltage_mv <= 65535 -> whole <= 65"
+)]
 pub const fn split_volts_hundredths(voltage_mv: u16) -> (u8, u8) {
     let centivolts = ((voltage_mv as u32) + 5) / 10;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "voltage_mv <= 65535 so whole volts <= 65"
-    )]
-    let whole = (centivolts / 100) as u8;
-    let frac = (centivolts % 100) as u8;
-    (whole, frac)
+    ((centivolts / 100) as u8, (centivolts % 100) as u8)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct EstimatorState {
-    filtered_mv: u16,
-    reported_soc: u8,
-    level: BatteryLevel,
-    anchor_mv: u16,
-}
-
-/// Stateful pure-integer Li-ion battery estimator with IIR smoothing, hysteresis,
-/// and a monotonic discharge guard.
+/// Stateful Li-ion estimator with `alpha = 1/8` IIR smoothing, hysteresis, and monotonic `SoC` guard.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct BatteryEstimator {
-    state: Option<EstimatorState>,
+    state: Option<(BatteryReading, u16)>, // (last reading, low-water anchor_mv)
 }
 
 impl BatteryEstimator {
@@ -262,74 +173,59 @@ impl BatteryEstimator {
         Self { state: None }
     }
 
-    /// Returns the most recent filtered [`BatteryReading`], or `None` before the first sample.
+    /// Returns the most recent filtered [`BatteryReading`], if initialized.
     #[must_use]
     pub const fn reading(&self) -> Option<BatteryReading> {
         match self.state {
-            Some(s) => Some(BatteryReading {
-                voltage_mv: s.filtered_mv,
-                soc_percent: s.reported_soc,
-                level: s.level,
-            }),
+            Some((reading, _)) => Some(reading),
             None => None,
         }
     }
 
-    /// Incorporates a new battery voltage measurement in millivolts and returns the updated reading.
-    ///
-    /// The first sample initializes internal state directly. Subsequent updates apply
-    /// `alpha = 1/8` integer IIR smoothing, Schmitt-trigger hysteresis on [`BatteryLevel`],
-    /// and a monotonic discharge guard that unlocks upward `SoC` updates only on a sustained
-    /// charging rise (`>= anchor_mv + 80 mV` or `>= 4150 mV`).
+    /// Incorporates a voltage measurement in millivolts and returns the updated reading.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "IIR average of two u16 fits in u16"
+    )]
     pub fn update_mv(&mut self, sample_mv: u16) -> BatteryReading {
-        let next = match self.state {
-            None => EstimatorState {
-                filtered_mv: sample_mv,
-                reported_soc: voltage_mv_to_soc_percent(sample_mv),
-                level: classify_battery(sample_mv),
-                anchor_mv: sample_mv,
-            },
-            Some(prev) => {
-                let filtered = (7 * u32::from(prev.filtered_mv) + u32::from(sample_mv) + 4) / 8;
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "weighted average of two u16 values is <= u16::MAX"
-                )]
-                let filtered_mv = filtered as u16;
-                let level = next_level_with_hysteresis(prev.level, filtered_mv);
-                let raw_soc = voltage_mv_to_soc_percent(filtered_mv);
-                let (reported_soc, anchor_mv) = if filtered_mv
-                    >= prev.anchor_mv.saturating_add(CHARGE_RISE_UNLOCK_DELTA_MV)
-                    || filtered_mv >= CHARGE_UNLOCK_MV
+        let (reading, anchor_mv) = match self.state {
+            None => (
+                BatteryReading {
+                    voltage_mv: sample_mv,
+                    soc_percent: voltage_mv_to_soc_percent(sample_mv),
+                    level: classify_battery(sample_mv),
+                },
+                sample_mv,
+            ),
+            Some((prev, prev_anchor)) => {
+                let voltage_mv =
+                    ((7 * u32::from(prev.voltage_mv) + u32::from(sample_mv) + 4) / 8) as u16;
+                let level = next_level_with_hysteresis(prev.level, voltage_mv);
+                let raw_soc = voltage_mv_to_soc_percent(voltage_mv);
+                let (soc_percent, anchor) = if voltage_mv
+                    >= prev_anchor.saturating_add(CHARGE_RISE_UNLOCK_DELTA_MV)
+                    || voltage_mv >= CHARGE_UNLOCK_MV
                 {
-                    (raw_soc, filtered_mv)
+                    (raw_soc, voltage_mv)
                 } else {
-                    (
-                        prev.reported_soc.min(raw_soc),
-                        prev.anchor_mv.min(filtered_mv),
-                    )
+                    (prev.soc_percent.min(raw_soc), prev_anchor.min(voltage_mv))
                 };
-
-                EstimatorState {
-                    filtered_mv,
-                    reported_soc,
-                    level,
-                    anchor_mv,
-                }
+                (
+                    BatteryReading {
+                        voltage_mv,
+                        soc_percent,
+                        level,
+                    },
+                    anchor,
+                )
             }
         };
-
-        self.state = Some(next);
-        BatteryReading {
-            voltage_mv: next.filtered_mv,
-            soc_percent: next.reported_soc,
-            level: next.level,
-        }
+        self.state = Some((reading, anchor_mv));
+        reading
     }
 
-    /// Filters a 5-sample `ADC1_IN1` burst with [`median5`], applies optional `VREFINT`
-    /// ratiometric compensation (falling back to nominal 3.3 V conversion if absent or
-    /// implausible), and updates the estimator state.
+    /// Applies [`median5`] and optional `VREFINT` compensation (falling back to nominal `3.3 V`)
+    /// to a 5-sample ADC burst and updates the estimator.
     pub fn update_samples(
         &mut self,
         raw_adc: [u16; 5],
@@ -343,35 +239,15 @@ impl BatteryEstimator {
     }
 }
 
-/// Advances [`BatteryLevel`] with 100 mV hysteresis bands to prevent warning flicker under load.
-const fn next_level_with_hysteresis(prev: BatteryLevel, filtered_mv: u16) -> BatteryLevel {
+const fn next_level_with_hysteresis(prev: BatteryLevel, mv: u16) -> BatteryLevel {
     match prev {
-        BatteryLevel::Normal => {
-            if filtered_mv <= DEFAULT_CRITICAL_BATTERY_MV {
-                BatteryLevel::Critical
-            } else if filtered_mv <= DEFAULT_LOW_BATTERY_MV {
-                BatteryLevel::Low
-            } else {
-                BatteryLevel::Normal
-            }
+        BatteryLevel::Normal => classify_battery(mv),
+        BatteryLevel::Low if mv <= DEFAULT_CRITICAL_BATTERY_MV => BatteryLevel::Critical,
+        BatteryLevel::Low | BatteryLevel::Critical if mv >= DEFAULT_LOW_RECOVERY_MV => {
+            BatteryLevel::Normal
         }
-        BatteryLevel::Low => {
-            if filtered_mv <= DEFAULT_CRITICAL_BATTERY_MV {
-                BatteryLevel::Critical
-            } else if filtered_mv >= DEFAULT_LOW_RECOVERY_MV {
-                BatteryLevel::Normal
-            } else {
-                BatteryLevel::Low
-            }
-        }
-        BatteryLevel::Critical => {
-            if filtered_mv >= DEFAULT_LOW_RECOVERY_MV {
-                BatteryLevel::Normal
-            } else if filtered_mv >= DEFAULT_CRITICAL_RECOVERY_MV {
-                BatteryLevel::Low
-            } else {
-                BatteryLevel::Critical
-            }
-        }
+        BatteryLevel::Low => BatteryLevel::Low,
+        BatteryLevel::Critical if mv >= DEFAULT_CRITICAL_RECOVERY_MV => BatteryLevel::Low,
+        BatteryLevel::Critical => BatteryLevel::Critical,
     }
 }

@@ -6,7 +6,7 @@
 
 ```text
 +------------------------------------------------------------------------------+
-|  firmware (cangye-c3m1-fw, thumbv7m-none-eabi, RTIC v2)                      |
+|  firmware (cangye-c3m1-fw, thumbv7m-none-eabi, cortex-m-rt + AtomicU32 ISRs) |
 |  - board.rs: verified C3M1 pinout, 72 MHz HSE PLL, NOJTAG remap, IWDG        |
 |  - drivers/lcd_fsmc.rs: 8-bit 8080 FSMC ST7789 (320x240, MADCTL=0xA0)        |
 |    + zero-framebuffer c3m1_ui::Rgb565Canvas streaming                        |
@@ -14,7 +14,7 @@
 |  - drivers/sdio_dma.rs: 4-bit SDIO + DMA2 Ch4 (ES0340-compliant)             |
 |  - drivers/nv_flash.rs: wear-leveled FLASH_NV settings journal (0x0807_0000) |
 |  - self_test.rs: interactive hardware bring-up diagnostic screen              |
-|  - main.rs: 16-frame boot, live view + peaking, 8 KiB DNG, WFI sleep         |
+|  - main.rs: #[entry] + 5 AtomicU32 ISRs, live view, 8 KiB DNG, WFI sleep     |
 +--------------------------------------+---------------------------------------+
                                        |
       +--------------------------------+--------------------------------+
@@ -46,7 +46,7 @@
 |---|---|---|---|
 | `FLASH` | `0x0800_0000 .. 0x0807_0000` | 448 KiB | Firmware image |
 | `FLASH_NV` | `0x0807_0000 .. 0x0808_0000` | 64 KiB | Wear-leveled settings journal (`drivers/nv_flash.rs`, 32 × 2 KiB pages) |
-| `RAM` | `0x2000_0000 .. 0x2001_0000` | 64 KiB | Stack, RTIC tasks, 3-row peaking ring buffer, 8 KiB sector-aligned DNG/DMA buffer |
+| `RAM` | `0x2000_0000 .. 0x2001_0000` | 64 KiB | Stack, static `.bss` state, 3-row peaking ring buffer, 8 KiB sector-aligned DNG/DMA buffer |
 
 `firmware/src/drivers/nv_flash.rs` stores `PersistedSettings` (`UiTheme`, `Asa`, `DialOrientation`, `DngBitDepth`, `focus_peaking`) as append-only 8-byte records protected by a `MAGIC` tag and `CRC16` inside `FLASH_NV`:
 
@@ -56,7 +56,7 @@
 
 ### Display Architecture (`crates/c3m1-ui` + `drivers/lcd_fsmc.rs`)
 
-Both the STM32 firmware and desktop simulator render through `c3m1_ui::Rgb565Canvas` at the verified C3M1 production orientation of **`320×240` Landscape (`MADCTL = 0xA0`)**. On STM32, `LcdFsmc` implements `Rgb565Canvas` directly over 8-bit 8080 FSMC (`0x6000_0000` REG / `0x6000_0400` RAM) and streams live viewfinder rows (`320×210` in `Classic`, `320×212` in `Rangefinder`) line-by-line (optionally passing through a 3-row ring buffer into `apply_focus_peaking_row` with `CRIMSON` highlights), avoiding a 153 KiB framebuffer in 64 KiB SRAM. `Rangefinder` pairs this with pure-integer 4-bit anti-aliased proportional typography (`aa_font.rs`, `12.22 KiB` Flash) and a 16-frame boot animation (`~40 ms/frame`, feeding `IWDG`). See [docs/ui-themes.md](ui-themes.md) for theme layouts and palettes.
+Both the STM32 firmware and desktop simulator render through `c3m1_ui::Rgb565Canvas` at the verified C3M1 production orientation of **`320×240` Landscape (`MADCTL = 0xA0`)**. On STM32, `LcdFsmc` implements `Rgb565Canvas` directly over 8-bit 8080 FSMC (`0x6000_0000` REG / `0x6000_0400` RAM) and streams live viewfinder rows (`320×210` in `Classic`, `320×212` in `Rangefinder`) line-by-line (optionally passing through a 3-row ring buffer into `apply_focus_peaking_row` with `CRIMSON` highlights), avoiding a 153 KiB framebuffer in 64 KiB SRAM. `Rangefinder` pairs this with pure-integer 4-bit anti-aliased proportional typography (`aa_font.rs` + `assets/aa_fonts.bin`, `12.01 KiB` Flash) and a 16-frame boot animation (`~40 ms/frame`, feeding `IWDG`). See [docs/ui-themes.md](ui-themes.md) for theme layouts and palettes.
 
 ### First-Principles Battery Telemetry (`crates/c3m1-core::battery` + `board::BatteryAdc`)
 

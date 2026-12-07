@@ -11,7 +11,7 @@
 | **Design intent** | Pixel-accurate clean-room recreation of the official C3M1 production layout | Restrained rangefinder minimalism with pure-integer 4-bit anti-aliased proportional typography |
 | **Live viewport** | `320×210` (`y = 0..=209`) | `320×212` (`y = 0..=211`, +2 px unobstructed viewfinder, zero top bar) |
 | **Bottom HUD** | `30 px` solid black bar (`ASA:`, `SS:`, `[XX]` raw BCD hex, `X.XXV`) | `1 px` hairline (`y = 212`) + `27 px` jet-black bar (`1/500`, `ISO 100`, `DNG`/`RAW`, `4X`, `0042`, proportional battery + `SoC%`) |
-| **Typography** | Fixed-width bitmap fonts (`FONT_8X13_BOLD`, `FONT_9X15_BOLD`, `FONT_10X20`) | 4-bit (16-level) anti-aliased proportional Liberation Sans (`SANS_11`, `SANS_15`, `SANS_22_BOLD`, `12.22 KiB` Flash, zero float) |
+| **Typography** | Fixed-width bitmap fonts (`FONT_8X13_BOLD`, `FONT_9X15_BOLD`, `FONT_10X20`) | 4-bit (16-level) anti-aliased proportional Liberation Sans (`SANS_11`, `SANS_15`, `SANS_22_BOLD`, `12.01 KiB` packed `assets/aa_fonts.bin`, zero float) |
 | **Color philosophy** | Pure black + saturated green telemetry + red status/alerts | Pure jet black + crisp white/silver hierarchy + **single** `CRIMSON` (`#E20613`) accent |
 | **Zoom cue (`1X`↔`4X`)** | 300 ms transient white hollow frame + `4X`/`1X` text | 300 ms transient 12-px optical rangefinder corner L-brackets (`CRIMSON` for `4X`, `PURE_WHITE` for `1X`) + rounded crimson `4X` pill |
 | **Focus peaking** | Supported (highlights high-contrast edges in `CRIMSON`) | Native `CRIMSON` luminance-gradient edge overlay (`apply_focus_peaking_row`) |
@@ -63,7 +63,7 @@ Built around maximum unobstructed composition (`320×212`), pure-integer 4-bit a
 
 ## RGB565 Palettes
 
-Defined in `crates/c3m1-ui/src/palette.rs`:
+Defined in `crates/c3m1-ui/src/lib.rs` (`pub mod palette`):
 
 ### `Classic` Palette (`palette::classic`)
 
