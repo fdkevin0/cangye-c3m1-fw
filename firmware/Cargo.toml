@@ -9,9 +9,9 @@ description = "Clean-room STM32F103ZET6 embedded firmware for the Cangye C3 Mark
 publish = false
 
 [features]
-default = ["storage-pure-rust"]
-storage-pure-rust = ["c3m1-storage/storage-pure-rust"]
-storage-fatfs = ["c3m1-storage/storage-fatfs"]
+default = ["storage-sdmmc"]
+storage-sdmmc = ["c3m1-storage/sdmmc"]
+storage-fatfs = ["c3m1-storage/fatfs"]
 
 [dependencies]
 c3m1-core = { path = "../crates/c3m1-core" }

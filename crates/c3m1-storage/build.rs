@@ -1,7 +1,7 @@
-//! Build script for the optional `storage-fatfs` pure-C `FatFs` R0.15 FFI backend.
+//! Build script for the optional `fatfs` pure-C `FatFs` R0.15 FFI backend.
 //!
-//! When `storage-fatfs` is not enabled, this script exits immediately without invoking a C
-//! compiler. When `storage-fatfs` is enabled, it requires user-supplied `FatFs` R0.15 sources
+//! When `fatfs` is not enabled, this script exits immediately without invoking a C
+//! compiler. When `fatfs` is enabled, it requires user-supplied `FatFs` R0.15 sources
 //! (`vendor/fatfs/ff.c` and `vendor/fatfs/ffunicode.c`) so this repository ships zero
 //! third-party C blobs.
 
@@ -10,9 +10,9 @@ use std::path::PathBuf;
 use std::process;
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_STORAGE_FATFS");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_FATFS");
 
-    if env::var_os("CARGO_FEATURE_STORAGE_FATFS").is_none() {
+    if env::var_os("CARGO_FEATURE_FATFS").is_none() {
         return;
     }
 
@@ -27,10 +27,10 @@ fn main() {
 
     if !ff_c.is_file() || !ffunicode_c.is_file() {
         eprintln!(
-            "error: feature `storage-fatfs` enabled, but FatFs R0.15 sources were not found.\n\
+            "error: feature `fatfs` enabled, but FatFs R0.15 sources were not found.\n\
              Expected:\n  - {}\n  - {}\n\
              Place Chan's FatFs R0.15 (`ff.c`, `ffunicode.c`, `ff.h`, `ffconf.h`, `diskio.h`)\n\
-             under `{}` or use the default pure-Rust `storage-pure-rust` feature.",
+             under `{}` or use the default pure-Rust `sdmmc` feature.",
             ff_c.display(),
             ffunicode_c.display(),
             fatfs_dir.display()

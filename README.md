@@ -2,7 +2,7 @@
 
 Clean-room, unofficial open-source Rust firmware for the **Cangye C3 Mark I (C3M1)** retro digital camera (`STM32F103ZET6` + `OV7725` + `AL422B` + 2.0" `ST7789` `320×240` landscape IPS + 4-bit SDIO).
 
-![Classic vs Industrial UI themes](docs/assets/ui/theme-comparison.png)
+![Classic vs Rangefinder UI themes](docs/assets/ui/theme-comparison.png)
 
 > [!CAUTION]
 > **ELECTRICAL HAZARD — DO NOT PLUG A 5 V USB CABLE INTO THE MICRO-USB PORT (`USB1`)!**
@@ -17,14 +17,18 @@ Clean-room, unofficial open-source Rust firmware for the **Cangye C3 Mark I (C3M
 
 ## Controls & Features
 
-- **Dual `320×240` landscape UI themes** (`Classic` official layout & `Industrial` Braun/Leica M minimalism) rendered by `#![no_std]` `c3m1-ui` with zero framebuffer RAM overhead.
+- **Dual `320×240` landscape UI themes** (`Classic` official layout & `Rangefinder` minimalist 4-bit anti-aliased typography with crimson accent and smooth 16-frame boot animation) rendered by `#![no_std]` `c3m1-ui` with zero framebuffer RAM overhead.
 - **Tactile controls**:
-  - **`KEYISO` (`PF1`)**: Short-press cycles ISO (`100` → `200` → `400` → `800`); **long-press (~800 ms)** switches `Classic` ↔ `Industrial` theme.
-  - **`KEY4X` (`PF3`)**: Short-press toggles `1X`/`4X` digital zoom; **long-press (~800 ms)** toggles integer luminance **Focus Peaking**; **hold at boot** opens the **Hardware Self-Test** screen.
+  - **`KEYISO` (`PF1`)**: Short-press cycles ISO (`100` → `200` → `400` → `800`); **long-press (~800 ms)** switches `Classic` ↔ `Rangefinder` theme.
+  - **`KEY4X` (`PF3`)**: Short-press toggles `1X`/`4X` digital zoom; **long-press (~800 ms)** toggles integer luminance **Focus Peaking** (`CRIMSON`); **hold at boot** opens the **Hardware Self-Test** screen (`self_test.rs`).
   - **`KEYSHOT` (`PF2`) & Advance Lever (`PF10`)**: Debounced shutter capture followed by a non-blocking advance-lever prompt with auto-sleep timeout.
   - **16-position BCD Shutter Dial (`PF6..PF9`)**: Full `1/8000`..`1/4` table across all 16 detents (eliminating stock dead slots `9..15`), with `Normal` / `ReversedSilkscreen` support.
-- **Reliable storage & DNG 1.4**: 512-byte sector-aligned DNG 1.4 (`C3_00001.DNG`..`C3_99999.DNG`), ES0340-compliant 4-bit SDIO + `DMA2_Channel4`, recoverable hot-swap `NoCard` state, and pluggable `Storage` trait (`embedded-sdmmc` default + optional FatFs R0.15 exFAT FFI seam).
-- **Power & persistence**: Wear-leveled append-only settings journal in reserved `FLASH_NV` (`0x0807_0000`, never written on shutter clicks), true Cortex-M3 `WFI` sleep, and `IWDG` hardware watchdog.
+- **Reliable storage & DNG 1.4**: 512-byte sector-aligned DNG 1.4 (`C3_00001.DNG`..`C3_99999.DNG`), ES0340-compliant 4-bit SDIO + `DMA2_Channel4`, recoverable hot-swap `NoCard` state, and pluggable `Storage` trait (`SdmmcStorage` via `embedded-sdmmc` default + optional `FatFs` R0.15 `exFAT` FFI seam).
+- **Power, battery telemetry & persistence**: First-principles integer Li-ion telemetry (`VREFINT` ratiometric LDO compensation, 5-sample median spike rejection, 12-point `~0.35C` under-load OCV-SoC curve, and `BatteryEstimator` with IIR smoothing, hysteresis, and monotonic discharge guard), wear-leveled append-only settings journal in reserved `FLASH_NV` (`0x0807_0000`, never written on shutter clicks), true Cortex-M3 `WFI` sleep, and `IWDG` hardware watchdog.
+
+<p align="center">
+  <img src="docs/assets/ui/rangefinder-boot.gif" alt="Rangefinder 16-frame boot animation" width="320" />
+</p>
 
 ## Quick Start
 
@@ -35,7 +39,7 @@ rustup target add thumbv7m-none-eabi
 # Run host unit & integration tests (c3m1-core, c3m1-storage, c3m1-ui, c3m1-sim)
 cargo test
 
-# Render all 12 dual-theme UI screenshots into docs/assets/ui/
+# Render all 13 dual-theme UI assets (PNGs + rangefinder-boot.gif) into docs/assets/ui/
 cargo run -p c3m1-sim -- render-docs
 
 # Launch the interactive desktop simulator window (640x480)
@@ -51,7 +55,7 @@ Ready to flash a physical camera? Back up your stock Flash and follow [docs/hard
 
 | Guide | What You'll Find |
 |---|---|
-| [UI Themes & Screenshots](docs/ui-themes.md) | `Classic` vs `Industrial` layout comparison, all rendered screens, RGB565 palettes, and runtime controls |
+| [UI Themes & Screenshots](docs/ui-themes.md) | `Classic` vs `Rangefinder` layout comparison, animated boot GIF, all rendered screens, RGB565 palettes, and runtime controls |
 | [Simulator & Verification](docs/simulator.md) | Desktop simulator (`c3m1-sim`) keymap, headless E2E DNG check, and upstream QEMU Cortex-M3 smoke tests |
 | [Hardware Bring-Up Checklist](docs/hardware-bringup-checklist.md) | Day-one checklist from 3.3 V SWD polarity check and Self-Test through DNG validation and recovery |
 | [Flashing & Factory Recovery](docs/flashing-and-recovery.md) | `USB1` 3.3 V SWD pinout, Flash backup, `probe-rs`/OpenOCD flashing, and restoring `C3M1生产烧录.hex` |

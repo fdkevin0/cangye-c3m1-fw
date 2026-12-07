@@ -19,16 +19,16 @@ pub const DEFAULT_HEIGHT: u16 = 480;
 pub const ILLUMINANT_D65: u16 = 21;
 
 /// Default D65 XYZ-to-camera color matrix (scaled by 1024) calibrated for OV7725 raw output.
-pub const DEFAULT_COLOR_MATRIX_1: [SRational; 9] = [
-    SRational::new(1094, 1024),
-    SRational::new(-306, 1024),
-    SRational::new(146, 1024),
-    SRational::new(-442, 1024),
-    SRational::new(1388, 1024),
-    SRational::new(564, 1024),
-    SRational::new(-104, 1024),
-    SRational::new(250, 1024),
-    SRational::new(1624, 1024),
+pub const DEFAULT_COLOR_MATRIX_1: [SignedRational; 9] = [
+    SignedRational::new(1094, 1024),
+    SignedRational::new(-306, 1024),
+    SignedRational::new(146, 1024),
+    SignedRational::new(-442, 1024),
+    SignedRational::new(1388, 1024),
+    SignedRational::new(564, 1024),
+    SignedRational::new(-104, 1024),
+    SignedRational::new(250, 1024),
+    SignedRational::new(1624, 1024),
 ];
 
 /// Default neutral white-balance multipliers (`[R, G, B]`).
@@ -90,7 +90,7 @@ const IFD_START_OFFSET: usize = 8;
 // Out-of-line data pool offsets (all word-aligned; doubles 8-byte aligned at 352).
 // IFD0 occupies bytes 8..350 (2 + 28*12 + 4 = 342 bytes), padded to 352.
 const OFF_NOISE_PROFILE: usize = 352; // 16 bytes (2 * f64)
-const OFF_COLOR_MATRIX_1: usize = 368; // 72 bytes (9 * SRational)
+const OFF_COLOR_MATRIX_1: usize = 368; // 72 bytes (9 * SignedRational)
 const OFF_AS_SHOT_NEUTRAL: usize = 440; // 24 bytes (3 * Rational)
 const OFF_RESOLUTION: usize = 464; // 8 bytes (72 / 1 Rational, shared by X & Y)
 const OFF_MAKE: usize = 472; // 7 bytes ("Cangye\0") + 1 pad byte -> 480
@@ -131,14 +131,14 @@ impl Rational {
 
 /// Signed TIFF `SRATIONAL` pair (`num / den`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SRational {
+pub struct SignedRational {
     /// Numerator.
     pub num: i32,
     /// Denominator.
     pub den: i32,
 }
 
-impl SRational {
+impl SignedRational {
     /// Creates a new signed rational value.
     #[must_use]
     pub const fn new(num: i32, den: i32) -> Self {
@@ -256,7 +256,7 @@ pub struct DngConfig {
     /// Calibration illuminant code (`21` = CIE D65).
     pub calibration_illuminant_1: u16,
     /// 3x3 XYZ-to-camera color matrix under `calibration_illuminant_1`.
-    pub color_matrix_1: [SRational; 9],
+    pub color_matrix_1: [SignedRational; 9],
     /// Camera-space neutral white balance (`[R, G, B]`).
     pub as_shot_neutral: [Rational; 3],
     /// Single-plane DNG 1.4 noise model `[S, O]`.

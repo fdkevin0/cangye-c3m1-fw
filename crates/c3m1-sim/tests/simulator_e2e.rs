@@ -1,4 +1,4 @@
-//! Linear host integration tests for `c3m1-sim` headless E2E capture and PNG export.
+//! Linear host integration tests for `c3m1-sim` headless E2E capture and PNG/GIF export.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -47,12 +47,30 @@ fn headless_capture_e2e_writes_valid_fat16_dng() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn gif_summary(path: &Path) -> (u16, u16, usize) {
+    let file = File::open(path).expect("open generated GIF");
+    let mut decoder = gif::DecodeOptions::new()
+        .read_info(file)
+        .expect("decode GIF header");
+    let width = decoder.width();
+    let height = decoder.height();
+    let mut frames = 0usize;
+    while decoder
+        .read_next_frame()
+        .expect("decode GIF frame")
+        .is_some()
+    {
+        frames += 1;
+    }
+    (width, height, frames)
+}
+
 #[test]
-fn render_docs_assets_produces_twelve_crisp_pngs() {
+fn render_docs_assets_produces_thirteen_crisp_assets() {
     let dir = isolated_temp_dir("render-docs");
 
-    let written = render_docs_assets(&dir).expect("render documentation PNG assets");
-    assert_eq!(written.len(), 12);
+    let written = render_docs_assets(&dir).expect("render documentation PNG/GIF assets");
+    assert_eq!(written.len(), 13);
 
     assert_eq!(
         png_dimensions(&dir.join("classic-boot.png")),
@@ -75,27 +93,31 @@ fn render_docs_assets_produces_twelve_crisp_pngs() {
         (DOC_PNG_WIDTH, DOC_PNG_HEIGHT, png::ColorType::Rgb)
     );
     assert_eq!(
-        png_dimensions(&dir.join("industrial-boot.png")),
+        png_dimensions(&dir.join("rangefinder-boot.png")),
+        (DOC_PNG_WIDTH, DOC_PNG_HEIGHT, png::ColorType::Rgb)
+    );
+    let (gif_w, gif_h, gif_frames) = gif_summary(&dir.join("rangefinder-boot.gif"));
+    assert_eq!(u32::from(gif_w), DOC_PNG_WIDTH);
+    assert_eq!(u32::from(gif_h), DOC_PNG_HEIGHT);
+    assert!(gif_frames >= 16);
+    assert_eq!(
+        png_dimensions(&dir.join("rangefinder-live.png")),
         (DOC_PNG_WIDTH, DOC_PNG_HEIGHT, png::ColorType::Rgb)
     );
     assert_eq!(
-        png_dimensions(&dir.join("industrial-live.png")),
+        png_dimensions(&dir.join("rangefinder-zoom4x.png")),
         (DOC_PNG_WIDTH, DOC_PNG_HEIGHT, png::ColorType::Rgb)
     );
     assert_eq!(
-        png_dimensions(&dir.join("industrial-zoom4x.png")),
+        png_dimensions(&dir.join("rangefinder-peaking.png")),
         (DOC_PNG_WIDTH, DOC_PNG_HEIGHT, png::ColorType::Rgb)
     );
     assert_eq!(
-        png_dimensions(&dir.join("industrial-peaking.png")),
+        png_dimensions(&dir.join("rangefinder-lever.png")),
         (DOC_PNG_WIDTH, DOC_PNG_HEIGHT, png::ColorType::Rgb)
     );
     assert_eq!(
-        png_dimensions(&dir.join("industrial-lever.png")),
-        (DOC_PNG_WIDTH, DOC_PNG_HEIGHT, png::ColorType::Rgb)
-    );
-    assert_eq!(
-        png_dimensions(&dir.join("industrial-nocard.png")),
+        png_dimensions(&dir.join("rangefinder-nocard.png")),
         (DOC_PNG_WIDTH, DOC_PNG_HEIGHT, png::ColorType::Rgb)
     );
     assert_eq!(

@@ -17,6 +17,7 @@ c3m1-storage = { path = "../c3m1-storage", features = ["test-util"] }
 c3m1-ui = { path = "../c3m1-ui" }
 embedded-graphics = { version = "0.8", default-features = false }
 embedded-sdmmc = { version = "0.10", default-features = false }
+gif = "0.13"
 minifb = { version = "0.27", optional = true }
 png = "0.17"
 

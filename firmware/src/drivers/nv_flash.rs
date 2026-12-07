@@ -64,7 +64,7 @@ const _: () = {
 /// User-configurable camera settings persisted across power cycles in `FLASH_NV`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PersistedSettings {
-    /// Active `320 x 240` UI theme (`Classic` or `Industrial`).
+    /// Active `320 x 240` UI theme (`Classic` or `Rangefinder`).
     pub theme: UiTheme,
     /// Selected ISO/ASA sensitivity step.
     pub asa: Asa,
@@ -82,7 +82,7 @@ impl PersistedSettings {
     const fn encode_flags(self) -> u8 {
         let theme_bit = match self.theme {
             UiTheme::Classic => 0u8,
-            UiTheme::Industrial => 1u8,
+            UiTheme::Rangefinder => 1u8,
         };
         let asa_bits = match self.asa {
             Asa::Iso100 => 0u8,
@@ -112,7 +112,7 @@ impl PersistedSettings {
         let theme = if (flags & 0x01) == 0 {
             UiTheme::Classic
         } else {
-            UiTheme::Industrial
+            UiTheme::Rangefinder
         };
         let asa = match (flags >> 1) & 0x03 {
             0 => Asa::Iso100,
