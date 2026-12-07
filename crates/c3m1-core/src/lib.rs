@@ -14,11 +14,12 @@ pub mod filename;
 pub mod fsm;
 
 pub use battery::{
-    adc_raw_to_millivolts, average_adc_samples, classify_battery, format_volts_hundredths,
-    is_low_battery, BatteryLevel,
+    adc_to_mv, adc_to_mv_vrefint, average_adc_samples, classify_battery, is_low_battery, median5,
+    split_volts_hundredths, voltage_mv_to_soc_percent, BatteryEstimator, BatteryLevel,
+    BatteryReading, VREFINT_NOMINAL_MV,
 };
 pub use dng::{
-    build_dng_header, CfaPattern, DngBitDepth, DngConfig, Orientation, Rational, SRational,
+    build_dng_header, CfaPattern, DngBitDepth, DngConfig, Orientation, Rational, SignedRational,
     DNG_HEADER_SIZE,
 };
 pub use exposure::{Asa, DialOrientation, InvalidDialPositionError, ShutterDial, ShutterSetting};

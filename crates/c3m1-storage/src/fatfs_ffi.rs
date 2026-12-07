@@ -36,7 +36,7 @@ const SECTOR_SIZE_U16: u16 = 512;
 /// `FatFs` `DRESULT` status codes returned by `disk_read`, `disk_write`, and `disk_ioctl`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
-pub enum DResult {
+pub enum DiskResult {
     /// Successful operation (`RES_OK`).
     Ok = 0,
     /// Unrecoverable read/write error (`RES_ERROR`).
@@ -58,13 +58,13 @@ pub trait FatFsDiskOps {
     fn initialize(&mut self) -> u8;
 
     /// Reads `dst.len()` contiguous 512-byte sectors starting at `start_lba`.
-    fn read_sectors(&mut self, start_lba: u32, dst: &mut [Sector]) -> DResult;
+    fn read_sectors(&mut self, start_lba: u32, dst: &mut [Sector]) -> DiskResult;
 
     /// Writes `src.len()` contiguous 512-byte sectors starting at `start_lba`.
-    fn write_sectors(&mut self, start_lba: u32, src: &[Sector]) -> DResult;
+    fn write_sectors(&mut self, start_lba: u32, src: &[Sector]) -> DiskResult;
 
     /// Flushes any pending writes (`CTRL_SYNC`).
-    fn sync(&mut self) -> DResult;
+    fn sync(&mut self) -> DiskResult;
 
     /// Returns total card capacity in 512-byte sectors (`GET_SECTOR_COUNT`).
     fn sector_count(&mut self) -> Option<u32>;
@@ -81,9 +81,9 @@ struct DiskVtable {
     ctx: *mut c_void,
     status: unsafe fn(*mut c_void) -> u8,
     initialize: unsafe fn(*mut c_void) -> u8,
-    read_sectors: unsafe fn(*mut c_void, u32, &mut [Sector]) -> DResult,
-    write_sectors: unsafe fn(*mut c_void, u32, &[Sector]) -> DResult,
-    sync: unsafe fn(*mut c_void) -> DResult,
+    read_sectors: unsafe fn(*mut c_void, u32, &mut [Sector]) -> DiskResult,
+    write_sectors: unsafe fn(*mut c_void, u32, &[Sector]) -> DiskResult,
+    sync: unsafe fn(*mut c_void) -> DiskResult,
     sector_count: unsafe fn(*mut c_void) -> Option<u32>,
     erase_block_sectors: unsafe fn(*mut c_void) -> u32,
 }
@@ -110,7 +110,7 @@ pub unsafe fn register_disk<T: FatFsDiskOps>(ops: *mut T) {
         ctx: *mut c_void,
         lba: u32,
         dst: &mut [Sector],
-    ) -> DResult {
+    ) -> DiskResult {
         // SAFETY: `ctx` was created from a valid `*mut T` in `register_disk`.
         unsafe { (&mut *ctx.cast::<T>()).read_sectors(lba, dst) }
     }
@@ -118,11 +118,11 @@ pub unsafe fn register_disk<T: FatFsDiskOps>(ops: *mut T) {
         ctx: *mut c_void,
         lba: u32,
         src: &[Sector],
-    ) -> DResult {
+    ) -> DiskResult {
         // SAFETY: `ctx` was created from a valid `*mut T` in `register_disk`.
         unsafe { (&mut *ctx.cast::<T>()).write_sectors(lba, src) }
     }
-    unsafe fn trampoline_sync<T: FatFsDiskOps>(ctx: *mut c_void) -> DResult {
+    unsafe fn trampoline_sync<T: FatFsDiskOps>(ctx: *mut c_void) -> DiskResult {
         // SAFETY: `ctx` was created from a valid `*mut T` in `register_disk`.
         unsafe { (&mut *ctx.cast::<T>()).sync() }
     }
@@ -200,13 +200,13 @@ pub extern "C" fn disk_initialize(pdrv: u8) -> u8 {
 #[no_mangle]
 pub unsafe extern "C" fn disk_read(pdrv: u8, buff: *mut u8, sector: u32, count: u32) -> i32 {
     if buff.is_null() || count == 0 {
-        return DResult::InvalidParam as i32;
+        return DiskResult::InvalidParam as i32;
     }
     let Some(disk) = active_disk(pdrv) else {
-        return DResult::NotReady as i32;
+        return DiskResult::NotReady as i32;
     };
     let Ok(sector_count) = usize::try_from(count) else {
-        return DResult::InvalidParam as i32;
+        return DiskResult::InvalidParam as i32;
     };
     // SAFETY: FatFs passes a valid buffer of `count * 512` bytes; `Sector` has alignment 1.
     let dst = unsafe { slice::from_raw_parts_mut(buff.cast::<Sector>(), sector_count) };
@@ -222,13 +222,13 @@ pub unsafe extern "C" fn disk_read(pdrv: u8, buff: *mut u8, sector: u32, count: 
 #[no_mangle]
 pub unsafe extern "C" fn disk_write(pdrv: u8, buff: *const u8, sector: u32, count: u32) -> i32 {
     if buff.is_null() || count == 0 {
-        return DResult::InvalidParam as i32;
+        return DiskResult::InvalidParam as i32;
     }
     let Some(disk) = active_disk(pdrv) else {
-        return DResult::NotReady as i32;
+        return DiskResult::NotReady as i32;
     };
     let Ok(sector_count) = usize::try_from(count) else {
-        return DResult::InvalidParam as i32;
+        return DiskResult::InvalidParam as i32;
     };
     // SAFETY: FatFs passes a valid buffer of `count * 512` bytes; `Sector` has alignment 1.
     let src = unsafe { slice::from_raw_parts(buff.cast::<Sector>(), sector_count) };
@@ -245,7 +245,7 @@ pub unsafe extern "C" fn disk_write(pdrv: u8, buff: *const u8, sector: u32, coun
 #[no_mangle]
 pub unsafe extern "C" fn disk_ioctl(pdrv: u8, cmd: u8, buff: *mut c_void) -> i32 {
     let Some(disk) = active_disk(pdrv) else {
-        return DResult::NotReady as i32;
+        return DiskResult::NotReady as i32;
     };
 
     let result = match cmd {
@@ -255,40 +255,40 @@ pub unsafe extern "C" fn disk_ioctl(pdrv: u8, cmd: u8, buff: *mut c_void) -> i32
         }
         GET_SECTOR_COUNT => {
             if buff.is_null() {
-                DResult::InvalidParam
+                DiskResult::InvalidParam
             } else {
                 // SAFETY: `disk` context is valid; caller provides writable `u32` pointer.
                 match unsafe { (disk.sector_count)(disk.ctx) } {
                     Some(count) => {
                         // SAFETY: `buff` is non-null and caller guarantees writable `u32`.
                         unsafe { buff.cast::<u32>().write_unaligned(count) };
-                        DResult::Ok
+                        DiskResult::Ok
                     }
-                    None => DResult::Error,
+                    None => DiskResult::Error,
                 }
             }
         }
         GET_SECTOR_SIZE => {
             if buff.is_null() {
-                DResult::InvalidParam
+                DiskResult::InvalidParam
             } else {
                 // SAFETY: Caller provides writable `u16` buffer per FatFs `GET_SECTOR_SIZE`.
                 unsafe { buff.cast::<u16>().write_unaligned(SECTOR_SIZE_U16) };
-                DResult::Ok
+                DiskResult::Ok
             }
         }
         GET_BLOCK_SIZE => {
             if buff.is_null() {
-                DResult::InvalidParam
+                DiskResult::InvalidParam
             } else {
                 // SAFETY: `disk` context is valid; caller provides writable `u32` buffer.
                 let erase_sectors = unsafe { (disk.erase_block_sectors)(disk.ctx) };
                 // SAFETY: `buff` is non-null and caller guarantees writable `u32`.
                 unsafe { buff.cast::<u32>().write_unaligned(erase_sectors) };
-                DResult::Ok
+                DiskResult::Ok
             }
         }
-        _ => DResult::InvalidParam,
+        _ => DiskResult::InvalidParam,
     };
 
     result as i32

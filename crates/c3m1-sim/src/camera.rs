@@ -1,11 +1,11 @@
-//! Virtual C3M1 camera combining `CameraFsm`, `PureRustStorage`, and `c3m1-ui`.
+//! Virtual C3M1 camera combining `CameraFsm`, `SdmmcStorage`, and `c3m1-ui`.
 
 use c3m1_core::{
     build_dng_header, classify_battery, next_capture_index, Asa, CameraAction, CameraEvent,
     CameraFsm, CameraState, CaptureFilename, CardStatus, DialOrientation, DngConfig, ShutterDial,
     ZoomMode, DNG_HEADER_SIZE,
 };
-use c3m1_storage::{PureRustStorage, Storage, BLOCK_SIZE};
+use c3m1_storage::{SdmmcStorage, Storage, BLOCK_SIZE};
 use c3m1_ui::{
     apply_focus_peaking_row, render_hud_overlay, render_screen, viewport_rect, SliceCanvas,
     UiSnapshot, UiTheme, PIXEL_COUNT, SCREEN_WIDTH,
@@ -35,7 +35,7 @@ pub struct CaptureRecord {
 /// Complete virtual C3M1 camera instance for headless verification and interactive GUI use.
 pub struct VirtualCamera {
     fsm: CameraFsm,
-    storage: PureRustStorage<SimFat16Disk>,
+    storage: SdmmcStorage<SimFat16Disk>,
     theme: UiTheme,
     dial_orientation: DialOrientation,
     frame_count: u32,
@@ -60,13 +60,13 @@ impl VirtualCamera {
         let default_dial = ShutterDial::from_gpio_nibble(4, DialOrientation::Normal);
         Self {
             fsm: CameraFsm::new(Asa::Iso100, default_dial),
-            storage: PureRustStorage::new(SimFat16Disk::new_formatted()),
+            storage: SdmmcStorage::new(SimFat16Disk::new_formatted()),
             theme: UiTheme::Classic,
             dial_orientation: DialOrientation::Normal,
             frame_count: 0,
             battery_index: 1,
             battery_mv: BATTERY_PRESETS_MV[1],
-            boot_step: 9,
+            boot_step: 11,
             zoom_overlay_active: false,
             focus_peaking: false,
             peaking_threshold: DEFAULT_PEAKING_THRESHOLD,
@@ -90,7 +90,7 @@ impl VirtualCamera {
         self.theme = theme;
     }
 
-    /// Toggles between [`UiTheme::Classic`] and [`UiTheme::Industrial`].
+    /// Toggles between [`UiTheme::Classic`] and [`UiTheme::Rangefinder`].
     pub fn toggle_theme(&mut self) {
         self.theme = self.theme.toggle();
     }
@@ -119,9 +119,9 @@ impl VirtualCamera {
         self.frame_count
     }
 
-    /// Sets the displayed boot POST progress step (`0..=9`).
+    /// Sets the displayed boot progress/animation step (`0..=9` Classic, `0..=15` Rangefinder).
     pub fn set_boot_step(&mut self, step: u8) {
-        self.boot_step = step.min(9);
+        self.boot_step = step.min(15);
     }
 
     /// Overrides the displayed frame count (useful for deterministic doc screenshots).

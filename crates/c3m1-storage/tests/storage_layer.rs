@@ -2,7 +2,7 @@
 
 use c3m1_core::{build_dng_header, CaptureFilename, DngConfig};
 use c3m1_storage::{
-    BlockDevice, PureRustStorage, RamBlockDevice, RamBlockError, SdmmcBlockBridge, Sector, Storage,
+    BlockDevice, RamBlockDevice, RamBlockError, SdmmcBlockBridge, SdmmcStorage, Sector, Storage,
     StorageError, BLOCK_SIZE,
 };
 use embedded_sdmmc::{Block, BlockCount, BlockDevice as SdmmcBlockDevice, BlockIdx};
@@ -217,8 +217,8 @@ fn sdmmc_block_bridge_transfers_sectors_and_propagates_card_removal() {
 }
 
 #[test]
-fn pure_rust_storage_handles_unmounted_and_unformatted_errors() {
-    let mut storage = PureRustStorage::new(RamBlockDevice::<8>::new());
+fn sdmmc_storage_handles_unmounted_and_unformatted_errors() {
+    let mut storage = SdmmcStorage::new(RamBlockDevice::<8>::new());
     let name = CaptureFilename::format(1).unwrap();
 
     assert_eq!(storage.create_file(&name), Err(StorageError::NotMounted));
@@ -230,8 +230,8 @@ fn pure_rust_storage_handles_unmounted_and_unformatted_errors() {
 }
 
 #[test]
-fn pure_rust_storage_mounts_fat16_writes_aligned_dng_and_scans_max_index() {
-    let mut storage = PureRustStorage::new(Fat16Disk::new_formatted());
+fn sdmmc_storage_mounts_fat16_writes_aligned_dng_and_scans_max_index() {
+    let mut storage = SdmmcStorage::new(Fat16Disk::new_formatted());
 
     assert_eq!(storage.mount(), Ok(()));
     assert!(storage.is_mounted());

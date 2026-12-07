@@ -13,7 +13,8 @@
 |  - drivers/ov7725.rs: OD SCCB + OV7725 (QVGA/VGA RAW) + AL422B FIFO          |
 |  - drivers/sdio_dma.rs: 4-bit SDIO + DMA2 Ch4 (ES0340-compliant)             |
 |  - drivers/nv_flash.rs: wear-leveled FLASH_NV settings journal (0x0807_0000) |
-|  - main.rs: Self-Test, live view + peaking, 8 KiB DNG stream, true WFI sleep |
+|  - self_test.rs: interactive hardware bring-up diagnostic screen              |
+|  - main.rs: 16-frame boot, live view + peaking, 8 KiB DNG, WFI sleep         |
 +--------------------------------------+---------------------------------------+
                                        |
       +--------------------------------+--------------------------------+
@@ -23,17 +24,17 @@
 | (#![no_std], 0 dep) |<-----| (#![no_std])      |      | (#![no_std])         |
 | - dng.rs (512B)     |      | - Rgb565Canvas    |      | - BlockDevice trait  |
 | - exposure.rs (16x) |      | - Classic theme   |      | - Storage trait      |
-| - filename.rs (8.3) |      | - Industrial      |      | - storage-pure-rust  |
-| - fsm.rs            |      | - Focus peaking   |      |   (embedded-sdmmc)   |
-| - battery.rs (mV)   |      +-------------------+      | - storage-fatfs      |
-+---------------------+                ^                |   (5-fn FatFs seam)  |
-      ^                                |                +----------------------+
+| - filename.rs (8.3) |      | - Rangefinder     |      | - sdmmc              |
+| - fsm.rs            |      | - 4-bit AA fonts  |      |   (SdmmcStorage)     |
+| - battery.rs (mV)   |      | - Focus peaking   |      | - fatfs              |
++---------------------+      +-------------------+      |   (5-fn FatFs seam)  |
+      ^                                ^                +----------------------+
       |                                +------------------------+       ^
       |                                                         |       |
 +-----+-------------------------+                   +-----------+-------+------+
 | crates/c3m1-qemu-smoke        |                   | crates/c3m1-sim          |
 | (thumbv7m-none-eabi, no_std)  |                   | (host interactive & CI)  |
-| - upstream qemu-system-arm    |                   | - render-docs (12 PNGs)  |
+| - upstream qemu-system-arm    |                   | - render-docs (13 files) |
 |   -M lm3s6965evb semihosting  |                   | - capture-e2e (FAT16)    |
 +-------------------------------+                   | - --features window GUI  |
                                                     +--------------------------+
@@ -55,7 +56,16 @@
 
 ### Display Architecture (`crates/c3m1-ui` + `drivers/lcd_fsmc.rs`)
 
-Both the STM32 firmware and desktop simulator render through `c3m1_ui::Rgb565Canvas` at the verified C3M1 production orientation of **`320×240` Landscape (`MADCTL = 0xA0`)**. On STM32, `LcdFsmc` implements `Rgb565Canvas` directly over 8-bit 8080 FSMC (`0x6000_0000` REG / `0x6000_0400` RAM) and streams live viewfinder rows line-by-line (optionally passing through a 3-row ring buffer into `apply_focus_peaking_row`), avoiding a 153 KiB framebuffer in 64 KiB SRAM. See [docs/ui-themes.md](ui-themes.md) for theme layouts and palettes.
+Both the STM32 firmware and desktop simulator render through `c3m1_ui::Rgb565Canvas` at the verified C3M1 production orientation of **`320×240` Landscape (`MADCTL = 0xA0`)**. On STM32, `LcdFsmc` implements `Rgb565Canvas` directly over 8-bit 8080 FSMC (`0x6000_0000` REG / `0x6000_0400` RAM) and streams live viewfinder rows (`320×210` in `Classic`, `320×212` in `Rangefinder`) line-by-line (optionally passing through a 3-row ring buffer into `apply_focus_peaking_row` with `CRIMSON` highlights), avoiding a 153 KiB framebuffer in 64 KiB SRAM. `Rangefinder` pairs this with pure-integer 4-bit anti-aliased proportional typography (`aa_font.rs`, `12.22 KiB` Flash) and a 16-frame boot animation (`~40 ms/frame`, feeding `IWDG`). See [docs/ui-themes.md](ui-themes.md) for theme layouts and palettes.
+
+### First-Principles Battery Telemetry (`crates/c3m1-core::battery` + `board::BatteryAdc`)
+
+Because C3M1 lacks a dedicated fuel-gauge IC and feeds `VBAT` through a 1:2 divider (`PA1` / `ADC1_IN1`) under a `~350 mA` boost load with an `AMS1117-3.3` LDO (`±2%` `VDDA` drift), battery estimation is modeled end-to-end in pure integer arithmetic (zero `__aeabi_[fd]*` soft-float symbols):
+
+- **Ratiometric `VREFINT` compensation**: `BatteryAdc::read_compensated_mv()` samples both `ADC1_IN1` (`PA1`) and `ADC1_IN17` (`1.20 V` internal bandgap, `239.5`-cycle sample time) in 5-sample bursts, applies `median5` spike rejection, and computes `round(raw_adc * 2 * 1200 / raw_vrefint)` (`adc_to_mv_vrefint`), canceling `VDDA` tolerance drift with automatic fallback to nominal `3.3 V` (`adc_to_mv`) if `VREFINT` is outside `800..=2200`.
+- **12-point `~0.35C` under-load OCV-SoC curve**: `voltage_mv_to_soc_percent()` interpolates piecewise-linearly from `4120 mV` (`100%`) down to `3280 mV` (`0%`) matching a 1S Li-ion cell under C3M1's steady live-view load.
+- **Stateful `BatteryEstimator`**: Applies `alpha = 1/8` integer IIR smoothing, `100 mV` Schmitt-trigger hysteresis (`Low` `<= 3400 mV` / recover `>= 3500 mV`; `Critical` `<= 3250 mV` / recover `>= 3350 mV`), and a monotonic discharge guard that suppresses post-burst voltage rebound while unlocking upward `SoC` updates on sustained USB-C charging (`>= anchor_mv + 80 mV` or `>= 4150 mV`).
+- **Load-gated sampling**: `firmware/src/main.rs` refreshes the estimator every `5 s` strictly inside stable `CameraState::LiveView`—never during SDIO DNG writes—so capture current spikes cannot distort battery readings.
 
 ## 2. Pluggable `Storage` Trait & exFAT Migration Path
 
@@ -66,12 +76,12 @@ SD card filesystems are isolated behind two `no_std` traits in `crates/c3m1-stor
 
 ### Backends
 
-- **`storage-pure-rust` (default)**: Wraps `embedded-sdmmc` for 100% pure-Rust FAT16/FAT32 operation with zero C dependencies and zero FFI `unsafe`. Recommended for all SD/SDHC cards (and SDXC cards formatted FAT32).
-- **`storage-fatfs` (opt-in FFI seam)**: Exposes the exact 5-callback `extern "C"` `disk_*` interface (`disk_status`, `disk_initialize`, `disk_read`, `disk_write`, `disk_ioctl`) bridging `BlockDevice` to upstream 2-file pure-C ChaN FatFs R0.15 (`ff.c` + `ffunicode.c`) for native exFAT support. Upstream FatFs sources are **not** vendored in this repository; users enabling `--features storage-fatfs` place them in `vendor/fatfs/` (gitignored), and `build.rs` emits an explicit compile-time error if missing.
+- **`sdmmc` / `storage-sdmmc` (default)**: `SdmmcStorage` (`crates/c3m1-storage/src/sdmmc.rs`) wraps `embedded-sdmmc` for 100% pure-Rust FAT16/FAT32 operation with zero C dependencies and zero FFI `unsafe`. Recommended for all SD/SDHC cards (and SDXC cards formatted FAT32).
+- **`fatfs` / `storage-fatfs` (opt-in FFI seam)**: Exposes the exact 5-callback `extern "C"` `disk_*` interface (`disk_status`, `disk_initialize`, `disk_read`, `disk_write`, `disk_ioctl` returning `DiskResult`) bridging `BlockDevice` to upstream 2-file pure-C ChaN FatFs R0.15 (`ff.c` + `ffunicode.c`) for native exFAT support. Upstream FatFs sources are **not** vendored in this repository; users enabling `--features storage-fatfs` place them in `vendor/fatfs/` (gitignored), and `build.rs` emits an explicit compile-time error if missing.
 
 ### Path to 100% Pure-Rust exFAT
 
-Because `firmware` and `c3m1-core` interact only with the `Storage` trait, adopting a mature `no_std` pure-Rust exFAT crate in the future requires adding one adapter behind `Storage` and removing the optional `storage-fatfs` feature—with zero changes to `sdio_dma.rs`, DNG generation, or `CameraFsm`.
+Because `firmware` and `c3m1-core` interact only with the `Storage` trait, adopting a mature `no_std` pure-Rust exFAT crate in the future requires adding one adapter behind `Storage` and removing the optional `fatfs` / `storage-fatfs` feature—with zero changes to `sdio_dma.rs`, DNG generation, or `CameraFsm`.
 
 ## 3. Two-Layer Simulation & Verification Strategy
 
@@ -79,7 +89,7 @@ Hardware bring-up and CI regression testing use two complementary verification l
 
 1. **Layer 1 — Native Desktop Simulator (`crates/c3m1-sim`)**:
    - Shares `c3m1-core`, `c3m1-storage`, and `c3m1-ui` directly on the host over an in-memory FAT16 image (`RamBlockDevice`) and a synthetic golden-hour scene.
-   - Renders the `320×240` landscape UI (`render-docs` exports all 12 `2×` PNGs), supports interactive control simulation (`--features window -- run`), and runs headless `capture-e2e` in CI to write, read back, and binary-parse a complete `C3_00001.DNG` from FAT16.
+   - Renders the `320×240` landscape UI (`render-docs` exports all 13 `2×` assets: 11 theme PNGs, `rangefinder-boot.gif`, and `theme-comparison.png`), supports interactive control simulation (`--features window -- run`), and runs headless `capture-e2e` in CI to write, read back, and binary-parse a complete `C3_00001.DNG` from FAT16.
 2. **Layer 2 — Cortex-M3 Semihosting Smoke Tests (`crates/c3m1-qemu-smoke`)**:
    - Executes `thumbv7m-none-eabi` assertions of `c3m1-core` on unmodified upstream `qemu-system-arm -M lm3s6965evb` with ARM semihosting in CI, catching Cortex-M3 alignment, endianness, stack, and accidental soft-float regressions.
 

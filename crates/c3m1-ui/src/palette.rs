@@ -14,22 +14,24 @@ pub mod classic {
     pub const WHITE: u16 = 0xFFFF;
 }
 
-/// Restrained retro-industrial 8-token RGB565 palette (`Industrial` theme).
-pub mod industrial {
-    /// Matte black HUD bar and screen ground (`#000000`).
-    pub const MATTE_BLACK: u16 = 0x0000;
-    /// Dark anodized slate fill for modal plates (`#101418`).
-    pub const PANEL_SURFACE: u16 = 0x10A3;
-    /// Precision 1-px divider, counter window, and battery shell (`#393C41`).
-    pub const HAIRLINE: u16 = 0x39E8;
-    /// Quiet micro-label gray for secondary captions (`#8B8D94`).
-    pub const MUTED_LABEL: u16 = 0x8C72;
-    /// Warm off-white primary readout ink (`#F6F2EE`).
-    pub const INK_WHITE: u16 = 0xF79D;
-    /// Sole bold accent: `4X` pill, capture pulse, lever accent, focus peaking (`#FF6918`).
-    pub const SIGNAL_ORANGE: u16 = 0xFB43;
+/// Restrained rangefinder-inspired RGB565 palette (`Rangefinder` theme).
+pub mod rangefinder {
+    /// Pure jet black screen ground and HUD bar (`#000000`).
+    pub const JET_BLACK: u16 = 0x0000;
+    /// Crimson accent for boot badge, `4X` pill, capture dot, and focus peaking (`#E20613`).
+    pub const CRIMSON: u16 = 0xE022;
+    /// Pure white primary HUD values, boot mark, and rangefinder brackets (`#FFFFFF`).
+    pub const PURE_WHITE: u16 = 0xFFFF;
+    /// Quiet silver secondary telemetry: frame counter, battery percent, and subtitles (`#AEAEB2`).
+    pub const SILVER: u16 = 0xAD55;
+    /// Subtle muted label gray for `ISO` and `DNG` captions (`#6E6E73`).
+    pub const MUTED: u16 = 0x6B4D;
+    /// Ultra-fine 1-px divider hairline between viewport and instrument bar (`#242426`).
+    pub const HAIRLINE: u16 = 0x2124;
+    /// Matte charcoal fill for floating non-blocking pills (`#121214`).
+    pub const PILL_BG: u16 = 0x1082;
+    /// Refined titanium 1-px outline for floating pills (`#3A3A3C`).
+    pub const PILL_BORDER: u16 = 0x39E7;
     /// Low-battery warning amber (`<= 3400 mV`, `#FFB220`).
     pub const WARN_AMBER: u16 = 0xFD84;
-    /// Critical-battery and missing-card alert red (`<= 3250 mV`, `#EE3029`).
-    pub const ALERT_RED: u16 = 0xE985;
 }

@@ -9,10 +9,9 @@ use core::convert::Infallible;
 use core::fmt::Write as _;
 
 use c3m1_core::{
-    adc_raw_to_millivolts, classify_battery, format_volts_hundredths, BatteryLevel,
-    DialOrientation, ShutterDial,
+    classify_battery, split_volts_hundredths, BatteryLevel, DialOrientation, ShutterDial,
 };
-use c3m1_ui::palette::{classic, industrial};
+use c3m1_ui::palette::{classic, rangefinder};
 use c3m1_ui::Rgb565Canvas;
 use embedded_graphics::draw_target::DrawTarget;
 use embedded_graphics::geometry::{OriginDimensions, Point, Size};
@@ -38,7 +37,7 @@ pub fn run(
     watchdog: &mut Watchdog,
     dial_orientation: DialOrientation,
 ) {
-    lcd.fill_screen(industrial::MATTE_BLACK);
+    lcd.fill_screen(rangefinder::JET_BLACK);
 
     // Header bar and framing hairlines.
     draw_str(
@@ -47,19 +46,19 @@ pub fn run(
         12,
         10,
         "C3M1 HARDWARE SELF-TEST",
-        industrial::INK_WHITE,
-        industrial::MATTE_BLACK,
+        rangefinder::PURE_WHITE,
+        rangefinder::JET_BLACK,
     );
-    lcd.fill_rect(0, 28, SCREEN_WIDTH, 1, industrial::SIGNAL_ORANGE);
-    lcd.fill_rect(0, 212, SCREEN_WIDTH, 1, industrial::HAIRLINE);
+    lcd.fill_rect(0, 28, SCREEN_WIDTH, 1, rangefinder::CRIMSON);
+    lcd.fill_rect(0, 212, SCREEN_WIDTH, 1, rangefinder::HAIRLINE);
     draw_str(
         lcd,
         &FONT_6X12,
         12,
         220,
         "Press KEYSHOT (PF2) to continue normal boot",
-        industrial::MUTED_LABEL,
-        industrial::MATTE_BLACK,
+        rangefinder::MUTED,
+        rangefinder::JET_BLACK,
     );
 
     // Probe OV7725 once on entry (SCCB identity is static unless ribbon is reseated).
@@ -90,8 +89,8 @@ pub fn run(
             render_sd_row(lcd, sd_present, sd_blocks);
         }
 
-        // 2. Live battery voltage (`PA1` ADC1_IN1).
-        let mv = adc.read_raw_averaged().map_or(0, adc_raw_to_millivolts);
+        // 2. Live VREFINT-compensated battery voltage (`PA1` ADC1_IN1 + `ADC1_IN17`).
+        let mv = adc.read_compensated_mv().unwrap_or(0);
         render_battery_row(lcd, mv);
 
         // 3. Live 16-position BCD shutter dial (`PF6..PF9`).
@@ -140,11 +139,11 @@ fn render_sensor_row(lcd: &mut LcdFsmc, probe: Result<SensorId, CameraError>) {
                 id.ver,
                 id.mid()
             );
-            industrial::WARN_AMBER
+            rangefinder::WARN_AMBER
         }
         Err(_) => {
             let _ = write!(line, "OV7725 : SCCB NACK (check ribbon)");
-            industrial::ALERT_RED
+            rangefinder::CRIMSON
         }
     };
     draw_row(lcd, 40, line.as_str(), color);
@@ -154,25 +153,25 @@ fn render_sd_row(lcd: &mut LcdFsmc, present: bool, blocks: Option<u32>) {
     let mut line = StackStr::<48>::new();
     let color = if !present {
         let _ = write!(line, "SD PB7 : OUT (no card seated)         ");
-        industrial::WARN_AMBER
+        rangefinder::WARN_AMBER
     } else if let Some(count) = blocks {
         let mib = count / 2048;
         let _ = write!(line, "SD PB7 : IN  {count} blks ({mib} MiB)  ");
         classic::GREEN
     } else {
         let _ = write!(line, "SD PB7 : IN  INIT FAILED              ");
-        industrial::ALERT_RED
+        rangefinder::CRIMSON
     };
     draw_row(lcd, 66, line.as_str(), color);
 }
 
 fn render_battery_row(lcd: &mut LcdFsmc, mv: u16) {
-    let (whole, frac) = format_volts_hundredths(mv);
+    let (whole, frac) = split_volts_hundredths(mv);
     let level = classify_battery(mv);
     let (tag, color) = match level {
         BatteryLevel::Normal => ("OK  ", classic::GREEN),
-        BatteryLevel::Low => ("LOW ", industrial::WARN_AMBER),
-        BatteryLevel::Critical => ("CRIT", industrial::ALERT_RED),
+        BatteryLevel::Low => ("LOW ", rangefinder::WARN_AMBER),
+        BatteryLevel::Critical => ("CRIT", rangefinder::CRIMSON),
     };
     let mut line = StackStr::<48>::new();
     let _ = write!(
@@ -189,14 +188,14 @@ fn render_dial_row(lcd: &mut LcdFsmc, raw_bcd: u8, dial: ShutterDial) {
         "DIAL   : BCD={raw_bcd:2} (0x{raw_bcd:X}) -> 1/{:<4}       ",
         dial.denominator()
     );
-    draw_row(lcd, 118, line.as_str(), industrial::INK_WHITE);
+    draw_row(lcd, 118, line.as_str(), rangefinder::PURE_WHITE);
 }
 
 fn render_lever_row(lcd: &mut LcdFsmc, active: bool) {
     let (state, color) = if active {
-        ("ACTIVE (LOW) ", industrial::SIGNAL_ORANGE)
+        ("ACTIVE (LOW) ", rangefinder::CRIMSON)
     } else {
-        ("IDLE   (HIGH)", industrial::INK_WHITE)
+        ("IDLE   (HIGH)", rangefinder::PURE_WHITE)
     };
     let mut line = StackStr::<48>::new();
     let _ = write!(line, "LEVER  : PF10 {state}             ");
@@ -214,11 +213,11 @@ fn render_buttons_row(lcd: &mut LcdFsmc, inputs: &UserInputs) {
         line,
         "KEYS   : PF1:{iso} PF2:{shot} PF3:{zoom} PA3:{rst}    "
     );
-    draw_row(lcd, 170, line.as_str(), industrial::INK_WHITE);
+    draw_row(lcd, 170, line.as_str(), rangefinder::PURE_WHITE);
 }
 
 fn draw_row(lcd: &mut LcdFsmc, y: u16, text: &str, fg: u16) {
-    draw_str(lcd, &FONT_6X12, 12, y, text, fg, industrial::MATTE_BLACK);
+    draw_str(lcd, &FONT_6X12, 12, y, text, fg, rangefinder::JET_BLACK);
 }
 
 fn draw_str(lcd: &mut LcdFsmc, font: &MonoFont<'_>, x: u16, y: u16, text: &str, fg: u16, bg: u16) {

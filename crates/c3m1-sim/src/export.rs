@@ -1,4 +1,4 @@
-//! Headless PNG screenshot exporter, side-by-side theme plate, and E2E DNG verifier.
+//! Headless PNG/GIF screenshot exporter, side-by-side theme plate, and E2E DNG verifier.
 
 use std::fs::{self, File};
 use std::io::BufWriter;
@@ -36,18 +36,19 @@ pub struct CaptureE2eReport {
     pub output_path: PathBuf,
 }
 
-/// Renders all 12 crisp `2x` documentation screenshots (including `theme-comparison.png`).
+/// Renders all 13 crisp `2x` documentation assets (11 theme PNGs, `rangefinder-boot.gif`,
+/// and `theme-comparison.png`).
 ///
 /// # Errors
 ///
-/// Returns [`SimError::Io`], [`SimError::Png`], or [`SimError::Storage`] if creating
-/// directories, simulating camera transitions, or encoding any PNG fails.
+/// Returns [`SimError::Io`], [`SimError::Png`], [`SimError::Gif`], or [`SimError::Storage`]
+/// if creating directories, simulating camera transitions, or encoding any image fails.
 pub fn render_docs_assets(out_dir: &Path) -> Result<Vec<PathBuf>, SimError> {
     fs::create_dir_all(out_dir)?;
 
-    let mut written = Vec::with_capacity(12);
+    let mut written = Vec::with_capacity(13);
     let mut classic_live_buf = vec![0u16; PIXEL_COUNT];
-    let mut industrial_live_buf = vec![0u16; PIXEL_COUNT];
+    let mut rangefinder_live_buf = vec![0u16; PIXEL_COUNT];
 
     // 1. Classic theme sequence
     {
@@ -89,43 +90,47 @@ pub fn render_docs_assets(out_dir: &Path) -> Result<Vec<PathBuf>, SimError> {
         )?);
     }
 
-    // 2. Industrial theme sequence
+    // 2. Rangefinder theme sequence (still PNGs + animated boot GIF)
     {
         let mut cam = VirtualCamera::new();
-        cam.set_theme(UiTheme::Industrial);
+        cam.set_theme(UiTheme::Rangefinder);
         cam.set_frame_count(42);
-        cam.set_boot_step(7);
+        cam.set_boot_step(11);
         written.push(export_camera_png(
             &cam,
-            &out_dir.join("industrial-boot.png"),
+            &out_dir.join("rangefinder-boot.png"),
         )?);
+
+        let gif_path = out_dir.join("rangefinder-boot.gif");
+        write_rangefinder_boot_gif(&mut cam, &gif_path)?;
+        written.push(gif_path);
 
         let _ = cam.boot()?;
         cam.set_frame_count(42);
-        cam.render_rgb565(&mut industrial_live_buf);
+        cam.render_rgb565(&mut rangefinder_live_buf);
         written.push(export_rgb565_png(
-            &industrial_live_buf,
-            &out_dir.join("industrial-live.png"),
+            &rangefinder_live_buf,
+            &out_dir.join("rangefinder-live.png"),
         )?);
 
         // Focus peaking active over crisp architectural edges
         cam.set_focus_peaking(true);
         written.push(export_camera_png(
             &cam,
-            &out_dir.join("industrial-peaking.png"),
+            &out_dir.join("rangefinder-peaking.png"),
         )?);
         cam.set_focus_peaking(false);
 
-        // 4X digital zoom + subtle corner L-ticks
+        // 4X digital zoom + optical rangefinder corner L-brackets
         let _ = cam.press_iso(); // ISO 200
         let _ = cam.set_dial_position(3)?; // 1/1000
         let _ = cam.toggle_zoom();
         written.push(export_camera_png(
             &cam,
-            &out_dir.join("industrial-zoom4x.png"),
+            &out_dir.join("rangefinder-zoom4x.png"),
         )?);
 
-        // Capture -> restrained bottom-anchored Advance lever plate
+        // Capture -> matte floating Advance film lever capsule
         let _ = cam.toggle_zoom();
         cam.set_zoom_overlay(false);
         let _ = cam.set_dial_position(4)?;
@@ -133,20 +138,20 @@ pub fn render_docs_assets(out_dir: &Path) -> Result<Vec<PathBuf>, SimError> {
         cam.set_frame_count(43);
         written.push(export_camera_png(
             &cam,
-            &out_dir.join("industrial-lever.png"),
+            &out_dir.join("rangefinder-lever.png"),
         )?);
 
-        // Card removed -> clean recoverable No SD card plate
+        // Card removed -> clean recoverable No SD Card screen
         let _ = cam.toggle_card()?;
         written.push(export_camera_png(
             &cam,
-            &out_dir.join("industrial-nocard.png"),
+            &out_dir.join("rangefinder-nocard.png"),
         )?);
     }
 
     // 3. Side-by-side comparison plate for README
     let comparison_path = out_dir.join("theme-comparison.png");
-    write_theme_comparison_png(&comparison_path, &classic_live_buf, &industrial_live_buf)?;
+    write_theme_comparison_png(&comparison_path, &classic_live_buf, &rangefinder_live_buf)?;
     written.push(comparison_path);
 
     Ok(written)
@@ -288,7 +293,7 @@ fn upscale_rgb565_2x(pixels_320x240: &[u16]) -> Vec<u8> {
 fn write_theme_comparison_png(
     path: &Path,
     classic_320x240: &[u16],
-    industrial_320x240: &[u16],
+    rangefinder_320x240: &[u16],
 ) -> Result<(), SimError> {
     const PAD: usize = 16;
     const GAP: usize = 16;
@@ -321,13 +326,13 @@ fn write_theme_comparison_png(
         border_color,
     );
 
-    // Blit 2x upscaled Classic and Industrial displays.
+    // Blit 2x upscaled Classic and Rangefinder displays.
     let classic_rgb = upscale_rgb565_2x(classic_320x240);
-    let industrial_rgb = upscale_rgb565_2x(industrial_320x240);
+    let rangefinder_rgb = upscale_rgb565_2x(rangefinder_320x240);
     canvas.blit_rgb8(left_x, panel_y, PANEL_W, PANEL_H, &classic_rgb);
-    canvas.blit_rgb8(right_x, panel_y, PANEL_W, PANEL_H, &industrial_rgb);
+    canvas.blit_rgb8(right_x, panel_y, PANEL_W, PANEL_H, &rangefinder_rgb);
 
-    // Minimal typography labels above each panel (restored Braun/Leica discipline).
+    // Minimal typography labels above each panel.
     let title_style = MonoTextStyle::new(&FONT_8X13_BOLD, Rgb888::new(0xF0, 0xEE, 0xEA));
     let sub_style = MonoTextStyle::new(&FONT_6X12, Rgb888::new(0x88, 0x8C, 0x94));
 
@@ -344,17 +349,17 @@ fn write_theme_comparison_png(
     )
     .draw(&mut canvas);
 
-    // Small signal-orange register square beside Industrial header.
-    canvas.fill_rect(right_x, PAD + 7, 6, 6, [0xFF, 0x6A, 0x1A]);
+    // Crimson accent swatch (`#E20613`) beside Rangefinder header.
+    canvas.fill_rect(right_x, PAD + 7, 6, 6, [0xE2, 0x06, 0x13]);
     let _ = Text::new(
-        "INDUSTRIAL",
+        "RANGEFINDER",
         Point::new(to_i32(right_x + 12), to_i32(PAD + 14)),
         title_style,
     )
     .draw(&mut canvas);
     let _ = Text::new(
-        "Minimal retro-industrial instrument bar",
-        Point::new(to_i32(right_x + 104), to_i32(PAD + 14)),
+        "Minimal 4-bit AA rangefinder instrument bar",
+        Point::new(to_i32(right_x + 112), to_i32(PAD + 14)),
         sub_style,
     )
     .draw(&mut canvas);
@@ -362,6 +367,101 @@ fn write_theme_comparison_png(
     let w_u32 = u32::try_from(TOTAL_W).expect("comparison width fits in u32");
     let h_u32 = u32::try_from(TOTAL_H).expect("comparison height fits in u32");
     write_rgb8_png(path, w_u32, h_u32, &canvas.pixels)
+}
+
+/// Renders a smooth looping 2x (`640 x 480`) animated GIF of the 16-step `Rangefinder`
+/// boot sequence (`boot_step = 0..=15`: crimson emblem fade-in -> subtitle -> hold -> fade).
+fn write_rangefinder_boot_gif(cam: &mut VirtualCamera, path: &Path) -> Result<(), SimError> {
+    let width = u16::try_from(DOC_PNG_WIDTH).expect("GIF width fits in u16");
+    let height = u16::try_from(DOC_PNG_HEIGHT).expect("GIF height fits in u16");
+
+    let file = File::create(path)?;
+    let writer = BufWriter::new(file);
+    let mut encoder = gif::Encoder::new(writer, width, height, &[])?;
+    encoder.set_repeat(gif::Repeat::Infinite)?;
+
+    let mut fb = vec![0u16; PIXEL_COUNT];
+    // (boot_step, delay in 10 ms units): fade-in -> staggered subtitle -> hold -> gentle settle -> black pause.
+    let sequence: [(u8, u16); 17] = [
+        (0, 18),
+        (1, 6),
+        (2, 6),
+        (3, 6),
+        (4, 6),
+        (5, 6),
+        (6, 6),
+        (7, 6),
+        (8, 6),
+        (9, 6),
+        (10, 6),
+        (11, 6),
+        (12, 6),
+        (13, 90),
+        (14, 8),
+        (15, 8),
+        (0, 32),
+    ];
+
+    for (step, delay_cs) in sequence {
+        cam.set_boot_step(step);
+        cam.render_rgb565(&mut fb);
+        let rgb8 = upscale_rgb565_2x(&fb);
+        let frame = build_exact_gif_frame(width, height, &rgb8, delay_cs);
+        encoder.write_frame(&frame)?;
+    }
+
+    Ok(())
+}
+
+/// Builds a lossless color-indexed GIF frame when `rgb8` has <= 256 unique colors
+/// (exact for the anti-aliased `Rangefinder` boot emblem), falling back to `NeuQuant` otherwise.
+fn build_exact_gif_frame(
+    width: u16,
+    height: u16,
+    rgb8: &[u8],
+    delay_cs: u16,
+) -> gif::Frame<'static> {
+    let pixel_count = usize::from(width) * usize::from(height);
+    let mut palette_colors: Vec<[u8; 3]> = Vec::with_capacity(64);
+    let mut indices: Vec<u8> = Vec::with_capacity(pixel_count);
+    let mut fits_exact = true;
+
+    for px in rgb8.chunks_exact(3) {
+        let rgb = [px[0], px[1], px[2]];
+        if let Some(pos) = palette_colors.iter().position(|&c| c == rgb) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "palette_colors.len() <= 256 so pos fits in u8"
+            )]
+            indices.push(pos as u8);
+        } else if palette_colors.len() < 256 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "palette_colors.len() < 256 so index fits in u8"
+            )]
+            let idx = palette_colors.len() as u8;
+            palette_colors.push(rgb);
+            indices.push(idx);
+        } else {
+            fits_exact = false;
+            break;
+        }
+    }
+
+    let mut frame = if fits_exact {
+        let mut flat_palette = Vec::with_capacity(palette_colors.len() * 3);
+        for rgb in palette_colors {
+            flat_palette.extend_from_slice(&rgb);
+        }
+        let mut indexed = gif::Frame::from_indexed_pixels(width, height, indices, None);
+        indexed.palette = Some(flat_palette);
+        indexed
+    } else {
+        gif::Frame::from_rgb_speed(width, height, rgb8, 10)
+    };
+    frame.delay = delay_cs;
+    frame.dispose = gif::DisposalMethod::Keep;
+    frame
 }
 
 fn write_rgb8_png(path: &Path, width: u32, height: u32, rgb8: &[u8]) -> Result<(), SimError> {

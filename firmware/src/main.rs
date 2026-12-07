@@ -6,7 +6,7 @@
 //! - Wear-leveled settings persistence in reserved `FLASH_NV` (`0x0807_0000`, never written
 //!   on shutter clicks).
 //! - Optional hardware self-test diagnostic screen when `KEY4X` (`PF3`) is held at boot.
-//! - Zero-framebuffer `320 x 240` landscape UI (`Classic` / `Industrial`) rendered directly
+//! - Zero-framebuffer `320 x 240` landscape UI (`Classic` / `Rangefinder`) rendered directly
 //!   over 8-bit 8080 FSMC (`MADCTL = 0xA0`) via `c3m1-ui`.
 //! - Non-blocking VSYNC-framed live view with 4x digital zoom row extraction and optional
 //!   3-row BT.601 luminance focus peaking (`c3m1_ui::apply_focus_peaking_row`).
@@ -19,7 +19,7 @@
 
 mod board;
 mod drivers;
-mod selftest;
+mod self_test;
 
 use defmt_rtt as _;
 use panic_probe as _;
@@ -27,13 +27,13 @@ use panic_probe as _;
 use core::sync::atomic::AtomicU32;
 
 use c3m1_core::{
-    adc_raw_to_millivolts, build_dng_header, classify_battery, format_volts_hundredths,
-    next_capture_index, Asa, BatteryLevel, CameraAction, CameraEvent, CameraFsm, CameraState,
-    CaptureFilename, CardStatus, DngBitDepth, DngConfig, ShutterDial, ZoomMode,
+    build_dng_header, next_capture_index, split_volts_hundredths, Asa, BatteryEstimator,
+    BatteryLevel, CameraAction, CameraEvent, CameraFsm, CameraState, CaptureFilename, CardStatus,
+    DngBitDepth, DngConfig, ShutterDial, ZoomMode,
 };
-use c3m1_storage::{PureRustStorage, Storage, StorageError};
+use c3m1_storage::{SdmmcStorage, Storage, StorageError};
 use c3m1_ui::{
-    apply_focus_peaking_row, render_hud_overlay, render_screen, viewport_rect, UiSnapshot,
+    apply_focus_peaking_row, render_hud_overlay, render_screen, viewport_rect, UiSnapshot, UiTheme,
 };
 use cortex_m::peripheral::syst::SystClkSource;
 use stm32f1::stm32f103 as pac;
@@ -61,8 +61,12 @@ const LONG_PRESS_MS: u32 = 800;
 const BUTTON_DEBOUNCE_TICKS: u8 = 3;
 /// Transient `1X`/`4X` zoom bracket overlay duration in milliseconds.
 const ZOOM_OVERLAY_DURATION_MS: u32 = 300;
-/// BT.601 luminance gradient threshold for `SIGNAL_ORANGE` focus-peaking highlights.
+/// BT.601 luminance gradient threshold for `CRIMSON` focus-peaking highlights.
 const FOCUS_PEAKING_THRESHOLD: u16 = 40;
+/// Frame interval in milliseconds for the 16-frame `Rangefinder` boot animation (`~40 ms/frame`).
+const RANGEFINDER_BOOT_FRAME_MS: u32 = 40;
+/// Final step index of the 16-frame `Rangefinder` boot animation (`0..=15`).
+const RANGEFINDER_BOOT_MAX_STEP: u8 = 15;
 /// Number of VGA RAW frames discarded after mode switch so exposure/timing settle.
 const RAW_STABILIZE_FRAMES: u32 = 2;
 /// Bounded timeout waiting for one `OV_VSYNC` edge during capture (ms).
@@ -246,7 +250,7 @@ struct CameraRuntime<'a> {
     lcd: &'a mut LcdFsmc,
     camera: &'a mut Option<Ov7725>,
     fifo: &'a mut Al422bFifo,
-    storage: &'a mut PureRustStorage<SdioDmaBlockDevice>,
+    storage: &'a mut SdmmcStorage<SdioDmaBlockDevice>,
     led: &'a mut StatusLed,
     watchdog: &'a mut Watchdog,
     settings: &'a mut PersistedSettings,
@@ -275,18 +279,18 @@ macro_rules! runtime_from_idle {
 #[rtic::app(device = stm32f1::stm32f103, peripherals = true)]
 mod app {
     use super::{
-        adc_raw_to_millivolts, apply_focus_peaking_row, board, build_dng_header, classify_battery,
-        format_volts_hundredths, irq_flag, next_capture_index, pac, render_hud_overlay,
-        render_screen, selftest, viewport_rect, Al422bFifo, AlignedCaptureBuf, Asa, BatteryAdc,
-        BatteryLevel, ButtonOutcome, CameraAction, CameraEvent, CameraFsm, CameraRuntime,
-        CameraState, CaptureFilename, CardStatus, DngBitDepth, DngConfig, FifoFramePhase,
-        HoldButton, LcdFsmc, LcdOrientation, LiveViewRowBuffers, NvSettingsStore, OutputMode,
-        Ov7725, PersistedSettings, PureRustStorage, SccbBus, SdioDmaBlockDevice, ShutterDial,
-        StatusLed, Storage, StorageError, SystClkSource, Telemetry, UiSnapshot, UserInputs,
-        Watchdog, ZoomMode, BATTERY_POLL_TICKS, BUTTON_DEBOUNCE_TICKS, CAPTURE_BUF_SIZE,
-        FOCUS_PEAKING_THRESHOLD, LIVE_VIEW_HEIGHT, LIVE_VIEW_WIDTH, PENDING_FLAGS,
-        RAW_STABILIZE_FRAMES, SYSTICK_RELOAD_50MS, TICK_PERIOD_MS, VGA_PIXEL_COUNT,
-        VSYNC_TIMEOUT_MS, WATCHDOG_TIMEOUT_MS, ZOOM_OVERLAY_DURATION_MS,
+        apply_focus_peaking_row, board, build_dng_header, irq_flag, next_capture_index, pac,
+        render_hud_overlay, render_screen, self_test, split_volts_hundredths, viewport_rect,
+        Al422bFifo, AlignedCaptureBuf, Asa, BatteryAdc, BatteryEstimator, BatteryLevel,
+        ButtonOutcome, CameraAction, CameraEvent, CameraFsm, CameraRuntime, CameraState,
+        CaptureFilename, CardStatus, DngBitDepth, DngConfig, FifoFramePhase, HoldButton, LcdFsmc,
+        LcdOrientation, LiveViewRowBuffers, NvSettingsStore, OutputMode, Ov7725, PersistedSettings,
+        SccbBus, SdioDmaBlockDevice, SdmmcStorage, ShutterDial, StatusLed, Storage, StorageError,
+        SystClkSource, Telemetry, UiSnapshot, UiTheme, UserInputs, Watchdog, ZoomMode,
+        BATTERY_POLL_TICKS, BUTTON_DEBOUNCE_TICKS, CAPTURE_BUF_SIZE, FOCUS_PEAKING_THRESHOLD,
+        LIVE_VIEW_HEIGHT, LIVE_VIEW_WIDTH, PENDING_FLAGS, RANGEFINDER_BOOT_FRAME_MS,
+        RANGEFINDER_BOOT_MAX_STEP, RAW_STABILIZE_FRAMES, SYSTICK_RELOAD_50MS, TICK_PERIOD_MS,
+        VGA_PIXEL_COUNT, VSYNC_TIMEOUT_MS, WATCHDOG_TIMEOUT_MS, ZOOM_OVERLAY_DURATION_MS,
     };
     use core::sync::atomic::Ordering;
 
@@ -299,10 +303,11 @@ mod app {
         lcd: LcdFsmc,
         camera: Option<Ov7725>,
         fifo: Al422bFifo,
-        storage: PureRustStorage<SdioDmaBlockDevice>,
+        storage: SdmmcStorage<SdioDmaBlockDevice>,
         nv_store: NvSettingsStore,
         settings: PersistedSettings,
         telemetry: Telemetry,
+        battery_estimator: BatteryEstimator,
         inputs: UserInputs,
         led: StatusLed,
         adc: BatteryAdc,
@@ -353,10 +358,17 @@ mod app {
         led.turn_off();
 
         let mut adc = BatteryAdc::init(dp.ADC1);
-        let battery_mv = adc.read_raw_averaged().map_or(3_820, adc_raw_to_millivolts);
-        let battery_level = classify_battery(battery_mv);
-        let (whole, frac) = format_volts_hundredths(battery_mv);
-        defmt::info!("C3M1 boot: VBAT={}.{:02}V ({} mV)", whole, frac, battery_mv);
+        let mut battery_estimator = BatteryEstimator::new();
+        let initial_mv = adc.read_compensated_mv().unwrap_or(3_820);
+        let initial_battery = battery_estimator.update_mv(initial_mv);
+        let (whole, frac) = split_volts_hundredths(initial_battery.voltage_mv);
+        defmt::info!(
+            "C3M1 boot: VBAT={}.{:02}V ({} mV, {}% SoC)",
+            whole,
+            frac,
+            initial_battery.voltage_mv,
+            initial_battery.soc_percent
+        );
 
         // 5. Initialize 8-bit 8080 FSMC ST7789 display in 320x240 landscape (MADCTL = 0xA0).
         let mut lcd = LcdFsmc::init(dp.FSMC, LcdOrientation::default());
@@ -369,7 +381,7 @@ mod app {
         // 6. If KEY4X (PF3) is held at boot, run the interactive hardware self-test screen.
         if inputs.is_zoom4x_pressed() {
             defmt::info!("KEY4X held at boot: entering hardware self-test screen");
-            selftest::run(
+            self_test::run(
                 &mut lcd,
                 &mut sccb,
                 &mut sdio,
@@ -387,15 +399,19 @@ mod app {
         let mut fsm = CameraFsm::new(settings.asa, initial_dial);
         let mut telemetry = Telemetry {
             frame_count: 0,
-            battery_mv,
-            battery_level,
-            boot_step: 2,
+            battery_mv: initial_battery.voltage_mv,
+            battery_level: initial_battery.level,
+            boot_step: if settings.theme == UiTheme::Classic {
+                2
+            } else {
+                0
+            },
             zoom_overlay_ms: 0,
             hud_dirty: true,
             full_redraw_needed: true,
         };
 
-        // 7. Render Boot screen via c3m1-ui as camera and storage initialize.
+        // 7. Render initial Boot screen via c3m1-ui as camera and storage initialize.
         render_boot_progress(&mut lcd, settings, &fsm, &telemetry);
 
         // Probe OV7725 over strictly Open-Drain SCCB (PD3/PG13); never hang if unplugged.
@@ -419,11 +435,13 @@ mod app {
         fifo.disable_capture();
         watchdog.feed();
 
-        telemetry.boot_step = 5;
-        render_boot_progress(&mut lcd, settings, &fsm, &telemetry);
+        if settings.theme == UiTheme::Classic {
+            telemetry.boot_step = 5;
+            render_boot_progress(&mut lcd, settings, &fsm, &telemetry);
+        }
 
-        // 8. Mount FAT16/FAT32 SD card via PureRustStorage<SdioDmaBlockDevice> and scan index.
-        let mut storage = PureRustStorage::new(sdio);
+        // 8. Mount FAT16/FAT32 SD card via SdmmcStorage<SdioDmaBlockDevice> and scan index.
+        let mut storage = SdmmcStorage::new(sdio);
         let card_present = inputs.is_sd_card_present();
         let card_status = if card_present {
             if let Ok(max_idx) = mount_and_scan_storage(&mut storage) {
@@ -440,13 +458,26 @@ mod app {
         };
         watchdog.feed();
 
-        telemetry.boot_step = 9;
-        render_boot_progress(&mut lcd, settings, &fsm, &telemetry);
+        match settings.theme {
+            UiTheme::Classic => {
+                telemetry.boot_step = 9;
+                render_boot_progress(&mut lcd, settings, &fsm, &telemetry);
 
-        // Hold final Boot POST readout briefly (~300 ms) while feeding IWDG.
-        for _ in 0..6 {
-            watchdog.feed();
-            board::delay_ms(50);
+                // Hold final Boot POST readout briefly (~300 ms) while feeding IWDG.
+                for _ in 0..6 {
+                    watchdog.feed();
+                    board::delay_ms(50);
+                }
+            }
+            UiTheme::Rangefinder => {
+                // Smooth 16-frame emblem fade-in -> hold -> settle (~40 ms/frame), feeding IWDG.
+                for step in 0..=RANGEFINDER_BOOT_MAX_STEP {
+                    telemetry.boot_step = step;
+                    render_boot_progress(&mut lcd, settings, &fsm, &telemetry);
+                    watchdog.feed();
+                    board::delay_ms(RANGEFINDER_BOOT_FRAME_MS);
+                }
+            }
         }
 
         // 9. Transition FSM out of Boot into LiveView or recoverable NoCard.
@@ -492,6 +523,7 @@ mod app {
                 nv_store,
                 settings: settings_mut,
                 telemetry,
+                battery_estimator,
                 inputs,
                 led,
                 adc,
@@ -515,6 +547,7 @@ mod app {
         nv_store,
         settings,
         telemetry,
+        battery_estimator,
         inputs,
         led,
         adc,
@@ -599,7 +632,7 @@ mod app {
                 }
 
                 // Short-press KEYISO -> cycle ASA (persisted);
-                // Long-press KEYISO (~800 ms) -> toggle Classic/Industrial theme (persisted).
+                // Long-press KEYISO (~800 ms) -> toggle Classic/Rangefinder theme (persisted).
                 match iso_btn.on_tick(cx.local.inputs.is_iso_pressed()) {
                     ButtonOutcome::None => {}
                     ButtonOutcome::ShortPress => {
@@ -689,22 +722,26 @@ mod app {
                 }
                 *cx.local.last_lever_active = lever_now;
 
-                // Periodic integer battery refresh every 5.0 s (100 * 50 ms).
-                if tick_counter.is_multiple_of(BATTERY_POLL_TICKS) {
-                    if let Some(raw) = cx.local.adc.read_raw_averaged() {
-                        let mv = adc_raw_to_millivolts(raw);
-                        let level = classify_battery(mv);
-                        if mv != cx.local.telemetry.battery_mv
-                            || level != cx.local.telemetry.battery_level
+                // Periodic VREFINT-compensated battery refresh every 5.0 s (100 * 50 ms)
+                // in stable LiveView only (never mid-SD-write).
+                if tick_counter.is_multiple_of(BATTERY_POLL_TICKS)
+                    && cx.local.fsm.state() == CameraState::LiveView
+                {
+                    if let Some(sample_mv) = cx.local.adc.read_compensated_mv() {
+                        let reading = cx.local.battery_estimator.update_mv(sample_mv);
+                        if reading.voltage_mv != cx.local.telemetry.battery_mv
+                            || reading.level != cx.local.telemetry.battery_level
                         {
-                            cx.local.telemetry.battery_mv = mv;
-                            cx.local.telemetry.battery_level = level;
+                            cx.local.telemetry.battery_mv = reading.voltage_mv;
+                            cx.local.telemetry.battery_level = reading.level;
                             cx.local.telemetry.hud_dirty = true;
                         }
-                        if level == BatteryLevel::Critical
-                            && cx.local.fsm.state() != CameraState::Sleep
-                        {
-                            defmt::warn!("Critical battery ({} mV); entering sleep", mv);
+                        if reading.level == BatteryLevel::Critical {
+                            defmt::warn!(
+                                "Critical battery ({} mV, {}% SoC); entering sleep",
+                                reading.voltage_mv,
+                                reading.soc_percent
+                            );
                             let action = cx.local.fsm.handle_event(CameraEvent::IdleTimeout);
                             dispatch_action(action, &mut runtime_from_idle!(cx));
                         }
@@ -840,9 +877,9 @@ mod app {
         }
     }
 
-    /// Initializes the SDIO card, mounts FAT16/FAT32 via `PureRustStorage`, and scans max index.
+    /// Initializes the SDIO card, mounts FAT16/FAT32 via `SdmmcStorage`, and scans max index.
     fn mount_and_scan_storage(
-        storage: &mut PureRustStorage<SdioDmaBlockDevice>,
+        storage: &mut SdmmcStorage<SdioDmaBlockDevice>,
     ) -> Result<Option<u32>, ()> {
         let blocks = storage
             .with_device_mut(SdioDmaBlockDevice::init_card)
@@ -960,11 +997,11 @@ mod app {
 
     /// Streams one frozen `320 x 240` QVGA RGB565 frame from AL422B directly to [`LcdFsmc`].
     ///
-    /// - Targets the exact `viewport_rect(theme)` (`320 x 210` Classic or `320 x 214` Industrial).
-    /// - In `Digital4x`, extracts center `160 x 105` / `160 x 107` and scales 2x horizontally
+    /// - Targets the exact `viewport_rect(theme)` (`320 x 210` Classic or `320 x 212` Rangefinder).
+    /// - In `Digital4x`, extracts center `160 x 105` / `160 x 106` and scales 2x horizontally
     ///   and vertically into the full viewport with zero framebuffer allocation.
     /// - When `focus_peaking` is enabled, runs a 3-row ring buffer through
-    ///   [`apply_focus_peaking_row`] to highlight sharp edges in `SIGNAL_ORANGE`.
+    ///   [`apply_focus_peaking_row`] to highlight sharp edges in `CRIMSON`.
     fn stream_live_view_frame(
         fifo: &mut Al422bFifo,
         lcd: &mut LcdFsmc,
@@ -1195,7 +1232,7 @@ mod app {
             Ok(())
         })();
 
-        // Always close the handle so `PureRustStorage` never retains a stale open file.
+        // Always close the handle so `SdmmcStorage` never retains a stale open file.
         let close_res = rt
             .storage
             .close(handle)

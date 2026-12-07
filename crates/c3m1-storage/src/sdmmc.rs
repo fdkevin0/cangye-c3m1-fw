@@ -143,7 +143,7 @@ struct OpenCaptureFile {
 }
 
 /// Pure-Rust [`Storage`] implementation backed by `embedded-sdmmc` (FAT16/FAT32).
-pub struct PureRustStorage<D>
+pub struct SdmmcStorage<D>
 where
     D: BlockDevice,
     D::Error: 'static,
@@ -154,7 +154,7 @@ where
     next_handle_id: u32,
 }
 
-impl<D> PureRustStorage<D>
+impl<D> SdmmcStorage<D>
 where
     D: BlockDevice,
     D::Error: 'static,
@@ -216,7 +216,7 @@ where
     }
 }
 
-impl<D> Storage for PureRustStorage<D>
+impl<D> Storage for SdmmcStorage<D>
 where
     D: BlockDevice,
     D::Error: 'static,

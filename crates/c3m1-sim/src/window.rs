@@ -20,7 +20,7 @@ const ZOOM_OVERLAY_DURATION: Duration = Duration::from_millis(300);
 /// - `I`: cycle ISO (`100 -> 200 -> 400 -> 800`)
 /// - `Z`: toggle `1X`/`4X` digital zoom (300 ms overlay)
 /// - `P`: toggle focus peaking
-/// - `T`: toggle UI theme (`Classic` / `Industrial`)
+/// - `T`: toggle UI theme (`Classic` / `Rangefinder`)
 /// - `A`: pull mechanical film-advance lever
 /// - `Left` / `Right`: step shutter-speed dial (`0..=15`)
 /// - `C`: toggle SD card insertion / removal

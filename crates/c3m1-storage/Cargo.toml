@@ -8,9 +8,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["storage-pure-rust"]
-storage-pure-rust = ["dep:embedded-sdmmc"]
-storage-fatfs = []
+default = ["sdmmc"]
+sdmmc = ["dep:embedded-sdmmc"]
+fatfs = []
 test-util = []
 
 [dependencies]

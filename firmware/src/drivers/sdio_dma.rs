@@ -16,17 +16,15 @@
 use core::fmt;
 use core::sync::atomic::{compiler_fence, Ordering};
 
-use c3m1_storage::{BlockDevice, Sector, StorageError};
+use c3m1_storage::{BlockDevice, Sector, StorageError, BLOCK_SIZE};
 use stm32f1::stm32f103 as pac;
 
 use crate::board::{self, HCLK_HZ};
 
-/// Standard SD block size in bytes.
-pub const SD_BLOCK_SIZE: usize = 512;
-const SD_BLOCK_SIZE_U32: u32 = 512;
+const BLOCK_SIZE_U32: u32 = 512;
 
 /// Number of 32-bit words in one 512-byte SD block.
-const WORDS_PER_BLOCK: usize = SD_BLOCK_SIZE / 4;
+const WORDS_PER_BLOCK: usize = BLOCK_SIZE / 4;
 const WORDS_PER_BLOCK_U16: u16 = 128;
 
 /// Maximum blocks transferred in a single `CMD18`/`CMD25` DMA burst (64 * 128 = 8192 words <= `u16::MAX`).
@@ -242,7 +240,7 @@ impl SdioDmaBlockDevice {
         self.send_command(0, 0, ResponseType::None)?;
 
         // CMD8: SEND_IF_COND (2.7..3.6 V, check pattern 0xAA)
-        let is_v2 = match self.send_command(8, 0x0000_01AA, ResponseType::ShortCrc) {
+        let supports_sdhc = match self.send_command(8, 0x0000_01AA, ResponseType::ShortCrc) {
             Ok(resp) => {
                 if (resp & 0x0FFF) != 0x01AA {
                     return Err(SdioError::UnsupportedCard);
@@ -254,7 +252,11 @@ impl SdioDmaBlockDevice {
         };
 
         // ACMD41: SD_SEND_OP_COND (3.2..3.4 V window + HCS=1 for SD v2.0+ SDHC/SDXC)
-        let acmd41_arg: u32 = if is_v2 { 0x4030_0000 } else { 0x0030_0000 };
+        let acmd41_arg: u32 = if supports_sdhc {
+            0x4030_0000
+        } else {
+            0x0030_0000
+        };
         let mut ocr = 0u32;
         let mut powered_up = false;
         for _ in 0..ACMD41_MAX_ATTEMPTS {
@@ -273,7 +275,7 @@ impl SdioDmaBlockDevice {
             return Err(SdioError::InitTimeout);
         }
 
-        let addressing = if is_v2 && (ocr & 0x4000_0000) != 0 {
+        let addressing = if supports_sdhc && (ocr & 0x4000_0000) != 0 {
             CardAddressing::BlockSdhc
         } else {
             CardAddressing::ByteSdsc
@@ -303,7 +305,7 @@ impl SdioDmaBlockDevice {
         check_r1(self.send_command(7, u32::from(rca) << 16, ResponseType::ShortCrc)?)?;
 
         // CMD16: SET_BLOCKLEN = 512 (mandatory for SDSC, accepted by SDHC)
-        check_r1(self.send_command(16, SD_BLOCK_SIZE_U32, ResponseType::ShortCrc)?)?;
+        check_r1(self.send_command(16, BLOCK_SIZE_U32, ResponseType::ShortCrc)?)?;
 
         // Switch card to 4-bit bus width: CMD55(RCA) + ACMD6(2)
         check_r1(self.send_command(55, u32::from(rca) << 16, ResponseType::ShortCrc)?)?;
@@ -427,7 +429,7 @@ impl SdioDmaBlockDevice {
         &mut self,
         info: CardInfo,
         lba: u32,
-        dst: &mut [u8; SD_BLOCK_SIZE],
+        dst: &mut [u8; BLOCK_SIZE],
     ) -> Result<(), SdioError> {
         let addr = card_address(info.addressing, lba)?;
 
@@ -435,7 +437,7 @@ impl SdioDmaBlockDevice {
         self.sdio.dctrl.reset();
         let mem_addr = self.dma_buf.as_mut_ptr() as u32;
         self.start_dma(mem_addr, WORDS_PER_BLOCK_U16, DmaDir::FromPeripheral);
-        self.arm_dpsm(SD_BLOCK_SIZE_U32, DmaDir::FromPeripheral);
+        self.arm_dpsm(BLOCK_SIZE_U32, DmaDir::FromPeripheral);
 
         if let Err(err) = self.send_command(17, addr, ResponseType::ShortCrc) {
             self.abort_data_dma();
@@ -462,7 +464,7 @@ impl SdioDmaBlockDevice {
         dst: &mut [Sector],
     ) -> Result<(), SdioError> {
         let block_count = dst.len();
-        let total_bytes = u32::try_from(block_count * SD_BLOCK_SIZE)
+        let total_bytes = u32::try_from(block_count * BLOCK_SIZE)
             .map_err(|_| SdioError::InvalidTransferBounds)?;
         let total_words = u16::try_from(block_count * WORDS_PER_BLOCK)
             .map_err(|_| SdioError::InvalidTransferBounds)?;
@@ -496,7 +498,7 @@ impl SdioDmaBlockDevice {
         &mut self,
         info: CardInfo,
         lba: u32,
-        src: &[u8; SD_BLOCK_SIZE],
+        src: &[u8; BLOCK_SIZE],
     ) -> Result<(), SdioError> {
         let addr = card_address(info.addressing, lba)?;
 
@@ -512,7 +514,7 @@ impl SdioDmaBlockDevice {
 
         let mem_addr = self.dma_buf.as_ptr() as u32;
         self.start_dma(mem_addr, WORDS_PER_BLOCK_U16, DmaDir::FromMemory);
-        self.arm_dpsm(SD_BLOCK_SIZE_U32, DmaDir::FromMemory);
+        self.arm_dpsm(BLOCK_SIZE_U32, DmaDir::FromMemory);
 
         let xfer_res = self.wait_data_and_dma(1);
         self.abort_data_dma();
@@ -531,7 +533,7 @@ impl SdioDmaBlockDevice {
         src: &[Sector],
     ) -> Result<(), SdioError> {
         let block_count = src.len();
-        let total_bytes = u32::try_from(block_count * SD_BLOCK_SIZE)
+        let total_bytes = u32::try_from(block_count * BLOCK_SIZE)
             .map_err(|_| SdioError::InvalidTransferBounds)?;
         let total_words = u16::try_from(block_count * WORDS_PER_BLOCK)
             .map_err(|_| SdioError::InvalidTransferBounds)?;
@@ -851,7 +853,7 @@ fn card_address(addressing: CardAddressing, lba: u32) -> Result<u32, SdioError> 
     match addressing {
         CardAddressing::BlockSdhc => Ok(lba),
         CardAddressing::ByteSdsc => lba
-            .checked_mul(SD_BLOCK_SIZE_U32)
+            .checked_mul(BLOCK_SIZE_U32)
             .ok_or(SdioError::InvalidTransferBounds),
     }
 }

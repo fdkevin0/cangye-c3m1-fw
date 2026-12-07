@@ -10,9 +10,9 @@
 use core::hint::black_box;
 
 use c3m1_core::battery::{
-    adc_raw_to_millivolts, average_adc_samples, classify_battery, format_volts_hundredths,
-    is_low_battery, BatteryLevel, ADC_MAX_12BIT, DEFAULT_CRITICAL_BATTERY_MV,
-    DEFAULT_LOW_BATTERY_MV,
+    adc_to_mv, adc_to_mv_vrefint, average_adc_samples, classify_battery, is_low_battery, median5,
+    split_volts_hundredths, voltage_mv_to_soc_percent, BatteryEstimator, BatteryLevel,
+    ADC_MAX_12BIT, DEFAULT_CRITICAL_BATTERY_MV, DEFAULT_LOW_BATTERY_MV,
 };
 use c3m1_core::dng::{
     build_dng_header, DngBitDepth, DngConfig, Orientation, DEFAULT_HEIGHT, DEFAULT_WIDTH,
@@ -228,9 +228,9 @@ fn check_exposure() {
         let lines = setting.exposure_lines();
         assert!(lines > 0, "OV7725 exposure lines must be > 0");
         assert_eq!(
-            u16::from_be_bytes([dial.aechh(), dial.aec()]),
+            u16::from_be_bytes([dial.aech(), dial.aec()]),
             lines,
-            "AECHH/AEC split matches exposure_lines"
+            "AECH/AEC split matches exposure_lines"
         );
         assert!(
             setting.denominator < prev_denom,
@@ -522,38 +522,22 @@ fn check_fsm_no_card_recovery(initial_dial: ShutterDial) {
 }
 
 fn check_battery() {
-    assert_eq!(adc_raw_to_millivolts(black_box(0)), 0, "0 ADC -> 0 mV");
+    assert_eq!(adc_to_mv(black_box(0)), 0, "0 ADC -> 0 mV");
     assert_eq!(
-        adc_raw_to_millivolts(black_box(ADC_MAX_12BIT)),
+        adc_to_mv(black_box(ADC_MAX_12BIT)),
         6600,
         "4095 ADC -> 6600 mV"
     );
     assert_eq!(
-        adc_raw_to_millivolts(black_box(5000)),
+        adc_to_mv(black_box(5000)),
         6600,
         "ADC > 4095 clamps to 6600 mV"
     );
     // Representative Li-ion points: ~3.25V, ~3.40V, ~3.71V, ~4.20V.
-    assert_eq!(
-        adc_raw_to_millivolts(black_box(2016)),
-        3249,
-        "ADC 2016 -> 3249 mV"
-    );
-    assert_eq!(
-        adc_raw_to_millivolts(black_box(2109)),
-        3399,
-        "ADC 2109 -> 3399 mV"
-    );
-    assert_eq!(
-        adc_raw_to_millivolts(black_box(2300)),
-        3707,
-        "ADC 2300 -> 3707 mV"
-    );
-    assert_eq!(
-        adc_raw_to_millivolts(black_box(2606)),
-        4200,
-        "ADC 2606 -> 4200 mV"
-    );
+    assert_eq!(adc_to_mv(black_box(2016)), 3249, "ADC 2016 -> 3249 mV");
+    assert_eq!(adc_to_mv(black_box(2109)), 3399, "ADC 2109 -> 3399 mV");
+    assert_eq!(adc_to_mv(black_box(2300)), 3707, "ADC 2300 -> 3707 mV");
+    assert_eq!(adc_to_mv(black_box(2606)), 4200, "ADC 2606 -> 4200 mV");
 
     assert_eq!(
         average_adc_samples(black_box(&[])),
@@ -599,15 +583,69 @@ fn check_battery() {
     );
 
     assert_eq!(
-        format_volts_hundredths(black_box(3746)),
+        split_volts_hundredths(black_box(3746)),
         (3, 75),
         "3746 mV rounds to 3.75V"
     );
     assert_eq!(
-        format_volts_hundredths(black_box(4200)),
+        split_volts_hundredths(black_box(4200)),
         (4, 20),
-        "4200 mV formats as 4.20V"
+        "4200 mV splits as 4.20V"
     );
+
+    check_battery_estimator();
+}
+
+fn check_battery_estimator() {
+    // VREFINT ratiometric compensation, median-5, 12-point SoC, and BatteryEstimator.
+    assert_eq!(
+        adc_to_mv_vrefint(black_box(2432), black_box(1536)),
+        Some(3800),
+        "VREFINT compensation at 3.20 V VDDA"
+    );
+    assert_eq!(
+        adc_to_mv_vrefint(black_box(2288), black_box(1445)),
+        Some(3800),
+        "VREFINT compensation at 3.40 V VDDA"
+    );
+    assert_eq!(
+        adc_to_mv_vrefint(black_box(2300), black_box(700)),
+        None,
+        "implausible low VREFINT rejected"
+    );
+    assert_eq!(
+        median5(black_box([2300, 4095, 2298, 0, 2302])),
+        2300,
+        "median5 rejects low and high spikes"
+    );
+    assert_eq!(
+        voltage_mv_to_soc_percent(black_box(4120)),
+        100,
+        "4120 mV is 100% SoC"
+    );
+    assert_eq!(
+        voltage_mv_to_soc_percent(black_box(3730)),
+        50,
+        "3730 mV is 50% SoC"
+    );
+    assert_eq!(
+        voltage_mv_to_soc_percent(black_box(3280)),
+        0,
+        "3280 mV is 0% SoC"
+    );
+
+    let mut estimator = BatteryEstimator::new();
+    let initial = estimator.update_samples(
+        black_box([2432, 4095, 2432, 0, 2432]),
+        black_box(Some(1536)),
+    );
+    assert_eq!(initial.voltage_mv, 3800, "initial filtered mV");
+    assert_eq!(initial.soc_percent, 63, "initial SoC at 3800 mV");
+    assert_eq!(initial.level, BatteryLevel::Normal, "initial level Normal");
+
+    let damped = estimator.update_mv(black_box(3400));
+    assert_eq!(damped.voltage_mv, 3750, "alpha=1/8 IIR damps 400 mV sag");
+    assert_eq!(damped.level, BatteryLevel::Normal, "sag stays Normal");
 }
 
 #[entry]

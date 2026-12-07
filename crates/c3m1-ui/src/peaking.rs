@@ -1,8 +1,8 @@
 //! Pure-integer luminance gradient focus-peaking filter for RGB565 scanlines.
 
-use crate::palette::industrial::SIGNAL_ORANGE;
+use crate::palette::rangefinder::CRIMSON;
 
-/// Highlights high-contrast focus edges along one RGB565 scanline in [`SIGNAL_ORANGE`].
+/// Highlights high-contrast focus edges along one RGB565 scanline in [`CRIMSON`].
 ///
 /// Uses a zero-allocation, integer-only BT.601 luminance 4-neighbor gradient estimator so
 /// the same row filter runs both scanline-by-scanline on STM32F103 and on full frames in
@@ -17,6 +17,21 @@ pub fn apply_focus_peaking_row(
     next_row: &[u16],
     out_row: &mut [u16],
     threshold: u16,
+) {
+    apply_focus_peaking_row_color(prev_row, curr_row, next_row, out_row, threshold, CRIMSON);
+}
+
+/// Highlights high-contrast focus edges along one RGB565 scanline using `highlight_color`.
+///
+/// Behaves identically to [`apply_focus_peaking_row`] while allowing callers to select
+/// a custom RGB565 focus-peaking accent color.
+pub fn apply_focus_peaking_row_color(
+    prev_row: &[u16],
+    curr_row: &[u16],
+    next_row: &[u16],
+    out_row: &mut [u16],
+    threshold: u16,
+    highlight_color: u16,
 ) {
     let len = prev_row
         .len()
@@ -54,7 +69,7 @@ pub fn apply_focus_peaking_row(
         let gradient = gx + gy;
 
         out_row[col] = if gradient >= min_grad {
-            SIGNAL_ORANGE
+            highlight_color
         } else {
             curr_row[col]
         };

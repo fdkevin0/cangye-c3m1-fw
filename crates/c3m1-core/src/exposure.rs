@@ -75,26 +75,26 @@ pub enum DialOrientation {
 pub struct ShutterSetting {
     /// Nominal shutter speed denominator (`1 / denominator` seconds, e.g., `1000` for `1/1000 s`).
     pub denominator: u16,
-    /// High byte written to OV7725 `AECHH` (`0x08`).
-    pub aechh: u8,
+    /// High byte written to OV7725 `AECH` (`0x08`).
+    pub aech: u8,
     /// Low byte written to OV7725 `AEC` (`0x10`).
     pub aec: u8,
 }
 
 impl ShutterSetting {
     const fn new(denominator: u16, exposure_lines: u16) -> Self {
-        let [aec, aechh] = exposure_lines.to_le_bytes();
+        let [aec, aech] = exposure_lines.to_le_bytes();
         Self {
             denominator,
-            aechh,
+            aech,
             aec,
         }
     }
 
-    /// Returns the combined 16-bit exposure line count (`(AECHH << 8) | AEC`).
+    /// Returns the combined 16-bit exposure line count (`(AECH << 8) | AEC`).
     #[must_use]
     pub const fn exposure_lines(self) -> u16 {
-        u16::from_be_bytes([self.aechh, self.aec])
+        u16::from_be_bytes([self.aech, self.aec])
     }
 }
 
@@ -194,10 +194,10 @@ impl ShutterDial {
         self.setting().denominator
     }
 
-    /// Returns the OV7725 `AECHH` (`0x08`) register byte.
+    /// Returns the OV7725 `AECH` (`0x08`) register byte.
     #[must_use]
-    pub const fn aechh(self) -> u8 {
-        self.setting().aechh
+    pub const fn aech(self) -> u8 {
+        self.setting().aech
     }
 
     /// Returns the OV7725 `AEC` (`0x10`) register byte.

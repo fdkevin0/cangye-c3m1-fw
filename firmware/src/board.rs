@@ -642,19 +642,27 @@ pub fn is_sd_card_present() -> bool {
     (idr & (1 << pins::SDOK_PB)) == 0
 }
 
-/// Single-channel ADC1 driver for the 1:2 battery divider on `PA1` (`ADC1_IN1`).
+/// ADC1 driver for the 1:2 battery divider (`PA1`, `ADC1_IN1`) and internal `VREFINT` (`ADC1_IN17`).
 pub struct BatteryAdc {
     adc1: pac::ADC1,
 }
 
 impl BatteryAdc {
-    /// Powers on ADC1, runs STM32F103 hardware calibration, and selects `ADC1_IN1`
-    /// with 239.5-cycle sampling time suited to the 10 kOhm / 10 kOhm divider.
+    /// External 1:2 battery divider channel (`PA1` -> `ADC1_IN1`).
+    const BAT_CHANNEL: u8 = 1;
+    /// Internal `1.20 V` bandgap reference channel (`ADC1_IN17`).
+    const VREFINT_CHANNEL: u8 = 17;
+    /// Bounded poll iterations waiting for ADC end-of-conversion (`EOC`).
+    const CONV_TIMEOUT: u32 = 50_000;
+
+    /// Powers on ADC1 with internal `VREFINT` (`TSVREFE`) enabled, runs STM32F103
+    /// hardware calibration, and configures 239.5-cycle sampling on both `ADC1_IN1`
+    /// (`PA1`) and `ADC1_IN17` (`VREFINT`).
     #[must_use]
     pub fn init(adc1: pac::ADC1) -> Self {
-        // Power up ADC1 and wait for stabilization (t_STAB >= 1 us).
-        adc1.cr2.write(|w| w.adon().enabled());
-        delay_us(5);
+        // Power up ADC1 and internal VREFINT bandgap; wait >= 10 us for t_STAB / t_START.
+        adc1.cr2.write(|w| w.adon().enabled().tsvrefe().set_bit());
+        delay_us(15);
 
         // Reset calibration registers and execute self-calibration (bounded wait).
         adc1.cr2.modify(|_, w| w.rstcal().set_bit());
@@ -663,38 +671,65 @@ impl BatteryAdc {
         adc1.cr2.modify(|_, w| w.cal().set_bit());
         let _ = wait_until(100_000, || adc1.cr2.read().cal().bit_is_clear());
 
-        // Channel 1 (`PA1`), 239.5-cycle sample time for divider impedance.
+        // Channel 1 (`PA1`) and Channel 17 (`VREFINT`): 239.5-cycle sample time (~20 us
+        // at 12 MHz ADCCLK) satisfies both divider impedance and the >= 17.1 us VREFINT spec.
         adc1.smpr2.modify(|_, w| w.smp1().cycles239_5());
+        adc1.smpr1.modify(|_, w| w.smp17().cycles239_5());
         // Single conversion sequence: length = 1 (L = 0), SQ1 = channel 1.
-        // SAFETY: Channel 1 is a valid ADC1 external input (`PA1`).
         adc1.sqr1.write(|w| w.l().bits(0));
-        // SAFETY: Channel 1 is valid in SQ1.
-        adc1.sqr3.write(|w| unsafe { w.sq1().bits(1) });
-        // Enable software trigger (`EXTTRIG = 1`, `EXTSEL = SWSTART = 0b111`).
+        // SAFETY: Channel 1 is a valid ADC1 external input (`PA1`).
+        adc1.sqr3
+            .write(|w| unsafe { w.sq1().bits(Self::BAT_CHANNEL) });
+        // Enable software trigger (`EXTTRIG = 1`, `EXTSEL = SWSTART = 0b111`), preserving TSVREFE.
         adc1.cr2
             .modify(|_, w| w.exttrig().enabled().extsel().swstart());
 
         Self { adc1 }
     }
 
-    /// Performs 4 conversions on `PA1` and returns the integer average (`0..=4095`).
+    /// Samples `ADC1_IN1` (5x median) and `ADC1_IN17` `VREFINT` (5x median) to compute
+    /// ratiometrically compensated battery voltage in millivolts.
     ///
-    /// Returns `None` if a conversion times out rather than hanging indefinitely.
+    /// Falls back to nominal 3.3 V conversion if the `VREFINT` reading is unavailable or
+    /// outside the plausible `800..=2200` range. Returns `None` if `ADC1_IN1` times out.
     #[must_use]
-    pub fn read_raw_averaged(&mut self) -> Option<u16> {
-        const SAMPLES: u32 = 4;
-        const CONV_TIMEOUT: u32 = 50_000;
+    pub fn read_compensated_mv(&mut self) -> Option<u16> {
+        let bat_samples = self.read_samples5(Self::BAT_CHANNEL)?;
+        let bat_median = c3m1_core::battery::median5(bat_samples);
 
-        let mut acc: u32 = 0;
-        for _ in 0..SAMPLES {
-            // Clear EOC by reading DR, then trigger SWSTART.
-            let _ = self.adc1.dr.read().bits();
-            self.adc1.cr2.modify(|_, w| w.swstart().set_bit());
-            wait_until(CONV_TIMEOUT, || self.adc1.sr.read().eoc().bit_is_set())?;
-            acc += u32::from(self.adc1.dr.read().data().bits());
+        let vref_median = self
+            .read_samples5(Self::VREFINT_CHANNEL)
+            .map(c3m1_core::battery::median5);
+
+        let mv = vref_median
+            .and_then(|vref| c3m1_core::battery::adc_to_mv_vrefint(bat_median, vref))
+            .unwrap_or_else(|| c3m1_core::battery::adc_to_mv(bat_median));
+
+        Some(mv)
+    }
+
+    fn select_channel(&mut self, channel: u8) {
+        // SAFETY: Only valid ADC1 channels (`BAT_CHANNEL = 1`, `VREFINT_CHANNEL = 17`) are passed.
+        self.adc1.sqr3.write(|w| unsafe { w.sq1().bits(channel) });
+    }
+
+    fn convert_once(&mut self) -> Option<u16> {
+        // Clear EOC by reading DR, then trigger SWSTART.
+        let _ = self.adc1.dr.read().bits();
+        self.adc1.cr2.modify(|_, w| w.swstart().set_bit());
+        wait_until(Self::CONV_TIMEOUT, || {
+            self.adc1.sr.read().eoc().bit_is_set()
+        })?;
+        Some(self.adc1.dr.read().data().bits())
+    }
+
+    fn read_samples5(&mut self, channel: u8) -> Option<[u16; 5]> {
+        self.select_channel(channel);
+        let mut samples = [0u16; 5];
+        for slot in &mut samples {
+            *slot = self.convert_once()?;
         }
-
-        u16::try_from(acc / SAMPLES).ok()
+        Some(samples)
     }
 }
 

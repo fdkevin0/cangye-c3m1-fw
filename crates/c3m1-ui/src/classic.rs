@@ -2,7 +2,7 @@
 
 use core::fmt::Write as _;
 
-use c3m1_core::{format_volts_hundredths, CameraState, DialOrientation, ShutterDial, ZoomMode};
+use c3m1_core::{split_volts_hundredths, CameraState, DialOrientation, ShutterDial, ZoomMode};
 use embedded_graphics::mono_font::ascii::{FONT_10X20, FONT_8X13_BOLD, FONT_9X15_BOLD};
 
 use crate::canvas::{stroke_rect, Rgb565Canvas, SCREEN_HEIGHT, SCREEN_WIDTH};
@@ -215,7 +215,7 @@ fn render_hud_bar<C: Rgb565Canvas>(canvas: &mut C, snap: &UiSnapshot) {
     );
 
     // Battery voltage readout
-    let (whole, frac) = format_volts_hundredths(snap.battery_mv);
+    let (whole, frac) = split_volts_hundredths(snap.battery_mv);
     let mut volt_buf = StackStr::<8>::new();
     let _ = write!(volt_buf, "{whole}.{frac:02}V");
     draw_text(

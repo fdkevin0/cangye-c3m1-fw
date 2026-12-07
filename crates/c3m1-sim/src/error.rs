@@ -1,4 +1,4 @@
-//! Error types for simulator I/O, storage, PNG export, and E2E verification.
+//! Error types for simulator I/O, storage, PNG/GIF export, and E2E verification.
 
 use std::fmt;
 use std::io;
@@ -6,13 +6,15 @@ use std::io;
 use c3m1_core::FilenameError;
 use c3m1_storage::{RamBlockError, StorageError};
 
-/// Error returned by headless simulation, PNG rendering, or DNG verification.
+/// Error returned by headless simulation, PNG/GIF rendering, or DNG verification.
 #[derive(Debug)]
 pub enum SimError {
     /// Host filesystem I/O failure.
     Io(io::Error),
     /// PNG encoding failure.
     Png(png::EncodingError),
+    /// GIF encoding failure.
+    Gif(gif::EncodingError),
     /// Virtual SD card or FAT16 storage error.
     Storage(StorageError<RamBlockError>),
     /// Capture filename allocation or formatting error.
@@ -31,6 +33,7 @@ impl fmt::Display for SimError {
         match self {
             Self::Io(err) => write!(f, "host I/O error: {err}"),
             Self::Png(err) => write!(f, "PNG encoding error: {err}"),
+            Self::Gif(err) => write!(f, "GIF encoding error: {err}"),
             Self::Storage(err) => write!(f, "virtual SD storage error: {err}"),
             Self::Filename(err) => write!(f, "capture filename error: {err}"),
             Self::InvalidState(msg) => write!(f, "invalid camera state: {msg}"),
@@ -46,6 +49,7 @@ impl std::error::Error for SimError {
         match self {
             Self::Io(err) => Some(err),
             Self::Png(err) => Some(err),
+            Self::Gif(err) => Some(err),
             Self::Storage(err) => Some(err),
             Self::Filename(err) => Some(err),
             Self::InvalidState(_) | Self::DngVerification(_) => None,
@@ -64,6 +68,12 @@ impl From<io::Error> for SimError {
 impl From<png::EncodingError> for SimError {
     fn from(err: png::EncodingError) -> Self {
         Self::Png(err)
+    }
+}
+
+impl From<gif::EncodingError> for SimError {
+    fn from(err: gif::EncodingError) -> Self {
+        Self::Gif(err)
     }
 }
 

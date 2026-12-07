@@ -1,7 +1,7 @@
 //! Binary TIFF/EP + DNG 1.4 IFD parser tests verifying `build_dng_header()`.
 
 use c3m1_core::dng::{
-    build_dng_header, CfaPattern, DngBitDepth, DngConfig, Orientation, Rational, SRational,
+    build_dng_header, CfaPattern, DngBitDepth, DngConfig, Orientation, Rational, SignedRational,
     DEFAULT_AS_SHOT_NEUTRAL, DEFAULT_COLOR_MATRIX_1, DEFAULT_NOISE_PROFILE, DNG_HEADER_SIZE,
     ILLUMINANT_D65,
 };
@@ -282,15 +282,15 @@ fn decodes_dng_1_4_cfa_color_calibration_and_noise_profile() {
     let cm = e24.offset();
     assert_eq!(
         [
-            SRational::new(read_i32(&header, cm), read_i32(&header, cm + 4)),
-            SRational::new(read_i32(&header, cm + 8), read_i32(&header, cm + 12)),
-            SRational::new(read_i32(&header, cm + 16), read_i32(&header, cm + 20)),
-            SRational::new(read_i32(&header, cm + 24), read_i32(&header, cm + 28)),
-            SRational::new(read_i32(&header, cm + 32), read_i32(&header, cm + 36)),
-            SRational::new(read_i32(&header, cm + 40), read_i32(&header, cm + 44)),
-            SRational::new(read_i32(&header, cm + 48), read_i32(&header, cm + 52)),
-            SRational::new(read_i32(&header, cm + 56), read_i32(&header, cm + 60)),
-            SRational::new(read_i32(&header, cm + 64), read_i32(&header, cm + 68)),
+            SignedRational::new(read_i32(&header, cm), read_i32(&header, cm + 4)),
+            SignedRational::new(read_i32(&header, cm + 8), read_i32(&header, cm + 12)),
+            SignedRational::new(read_i32(&header, cm + 16), read_i32(&header, cm + 20)),
+            SignedRational::new(read_i32(&header, cm + 24), read_i32(&header, cm + 28)),
+            SignedRational::new(read_i32(&header, cm + 32), read_i32(&header, cm + 36)),
+            SignedRational::new(read_i32(&header, cm + 40), read_i32(&header, cm + 44)),
+            SignedRational::new(read_i32(&header, cm + 48), read_i32(&header, cm + 52)),
+            SignedRational::new(read_i32(&header, cm + 56), read_i32(&header, cm + 60)),
+            SignedRational::new(read_i32(&header, cm + 64), read_i32(&header, cm + 68)),
         ],
         DEFAULT_COLOR_MATRIX_1
     );

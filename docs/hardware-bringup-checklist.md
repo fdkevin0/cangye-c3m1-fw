@@ -18,7 +18,7 @@ Follow this step-by-step checklist the first day you bring up a physical **Cangy
 - [ ] Enforce the **single power-source rule**:
   - Either switch camera power (`SW4`) **OFF** and power `VCC3.3` from the probe for flashing only, **OR**
   - Switch `SW4` **ON** (battery power) and leave the probe's 3.3 V output **disconnected** (connect Pin 1 only to `VTref`).
-- [ ] Confirm a FAT32-formatted SD/SDHC card (<= 32 GB recommended for default `storage-pure-rust`) is on hand, and disconnect any Type-C charging cable from `USB3` while operating the camera.
+- [ ] Confirm a FAT32-formatted SD/SDHC card (<= 32 GB recommended for default `storage-sdmmc`) is on hand, and disconnect any Type-C charging cable from `USB3` while operating the camera.
 
 ## 2. Back Up Factory Flash Before Erasing
 
@@ -57,7 +57,7 @@ openocd -f interface/stlink.cfg -f target/stm32f1x.cfg \
   - [ ] **LCD orientation & backlight**: Text renders crisp left-to-right in **`320×240` Landscape (`MADCTL = 0xA0`)**, backlight (`PF4`) is clean with no color inversion artifacts.
   - [ ] **OV7725 CMOS sensor**: Open-drain SCCB (`PD3`/`PG13`) detects the sensor with valid `PID`/`VER` (`0x77`/`0x21`) and `MID` (`0x7FA2`).
   - [ ] **SD card slot (`PB7` `SDOK`)**: Remove and re-insert the SD card; verify `PB7` toggles cleanly and reports a valid non-zero block count when seated.
-  - [ ] **Battery ADC (`PA1`)**: Millivolt reading is plausible for a Li-ion cell (`~3500–4200 mV`, matching a multimeter check).
+  - [ ] **Battery ADC (`PA1` + `VREFINT`)**: Ratiometrically compensated millivolt reading is plausible for a Li-ion cell (`~3500–4200 mV`, matching a multimeter check).
   - [ ] **16-position BCD shutter dial (`PF6..PF9`)**: Rotate through all 16 detents (`0..15`) and verify every value updates cleanly with zero stuck bits. *(Note whether your top-plate silkscreen reads ascending or reversed.)*
   - [ ] **Advance lever & tactile keys**: Pull the film-advance lever (`PF10`) and press `KEYISO` (`PF1`) / `KEY4X` (`PF3`) to confirm clean actuation.
 - [ ] Press **`KEYSHOT` (`PF2`)** to exit Self-Test and continue into normal boot.
@@ -68,7 +68,7 @@ openocd -f interface/stlink.cfg -f target/stm32f1x.cfg \
 - [ ] Short-press **`KEYISO` (`PF1`)**: confirm ISO cycles `100` → `200` → `400` → `800` and image brightness steps accordingly.
 - [ ] Rotate the **shutter dial**: confirm HUD shutter denominator updates smoothly across all 16 slots (`1/8000`..`1/4`) and exposure responds cleanly.
 - [ ] Short-press **`KEY4X` (`PF3`)**: confirm center `4X` digital zoom crop + 300 ms overlay, and short-press again to return to `1X`.
-- [ ] Long-press **`KEY4X` (~800 ms)**: confirm crisp `SIGNAL_ORANGE` focus-peaking highlights trace in-focus high-contrast edges as you turn the lens focus ring; long-press again to toggle off.
+- [ ] Long-press **`KEY4X` (~800 ms)**: confirm crisp `CRIMSON` focus-peaking highlights trace in-focus high-contrast edges as you turn the lens focus ring; long-press again to toggle off.
 - [ ] Verify status LED (`LED1`, `PD9`) is **completely off** (no dim red glow) in `LiveView`.
 
 ## 6. Capture `C3_00001.DNG` & Validate on Host
@@ -90,8 +90,8 @@ Expected key fields: `ImageWidth: 640`, `ImageHeight: 480`, `StripOffsets: 512`,
 
 ## 7. Theme Switch, `FLASH_NV` Persistence & Hot-Swap Recovery
 
-- [ ] Long-press **`KEYISO` (~800 ms)** in `LiveView`: verify the display immediately switches between `Classic` (`320×210` viewport) and `Industrial` (`320×214` viewport).
-- [ ] Change ISO and Focus Peaking, then **power-cycle** via `SW4` (**OFF** → wait 3 s → **ON**): verify your chosen theme, ISO, and Focus Peaking state are restored from `FLASH_NV` (`0x0807_0000`).
+- [ ] Long-press **`KEYISO` (~800 ms)** in `LiveView`: verify the display immediately switches between `Classic` (`320×210` viewport) and `Rangefinder` (`320×212` viewport, 4-bit AA typography, and Li-ion `SoC%`).
+- [ ] Change ISO and Focus Peaking, then **power-cycle** via `SW4` (**OFF** → wait 3 s → **ON**): verify your chosen theme (including the 16-frame `Rangefinder` crimson boot reveal when selected), ISO, and Focus Peaking state are restored from `FLASH_NV` (`0x0807_0000`).
 - [ ] Remove the SD card while powered on: verify the camera transitions cleanly to the recoverable `NoCard` screen (never hangs). Re-insert the SD card and verify automatic recovery back to `LiveView`.
 - [ ] Leave the camera idle for 60 seconds: verify backlight turns off and the MCU enters true `WFI` sleep; press `KEYSHOT` or pull the lever to wake cleanly.
 
