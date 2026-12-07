@@ -7,16 +7,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-[features]
-default = []
-framebuffer = []
-
 [dependencies]
 c3m1-core = { path = "../c3m1-core" }
 embedded-graphics = { version = "0.8", default-features = false }
-
-[dev-dependencies]
-c3m1-ui = { path = ".", features = ["framebuffer"] }
 
 [lints]
 workspace = true

@@ -1,31 +1,26 @@
 //! Interactive hardware self-test diagnostic screen triggered by holding `KEY4X` at boot.
-//!
-//! Displays live readings for every verified C3M1 subsystem during board bringup:
-//! OV7725 SCCB identity (`PID`/`VER`/`MID`), SD card detect (`PB7`) + block count,
-//! battery ADC voltage, 16-position BCD shutter dial (`PF6..PF9`), film-advance lever
-//! (`PF10`), and top/mainboard buttons (`PF1..PF3`, `PA3`). Press `KEYSHOT` (`PF2`) to continue.
 
-use core::convert::Infallible;
-use core::fmt::Write as _;
+use core::fmt::{self, Write as _};
 
 use c3m1_core::{
     classify_battery, split_volts_hundredths, BatteryLevel, DialOrientation, ShutterDial,
 };
-use c3m1_ui::palette::{classic, rangefinder};
+use c3m1_ui::palette::{classic, rangefinder as rf};
+use c3m1_ui::text::{draw_text, MonoFontId, StackStr, TextStyle};
 use c3m1_ui::Rgb565Canvas;
-use embedded_graphics::draw_target::DrawTarget;
-use embedded_graphics::geometry::{OriginDimensions, Point, Size};
-use embedded_graphics::image::ImageDrawable;
-use embedded_graphics::mono_font::ascii::{FONT_6X12, FONT_8X13_BOLD};
-use embedded_graphics::mono_font::MonoFont;
-use embedded_graphics::pixelcolor::BinaryColor;
-use embedded_graphics::primitives::Rectangle;
-use embedded_graphics::Pixel;
 
 use crate::board::{self, BatteryAdc, UserInputs, Watchdog};
-use crate::drivers::lcd_fsmc::{LcdFsmc, SCREEN_HEIGHT, SCREEN_WIDTH};
-use crate::drivers::ov7725::{CameraError, SccbBus, SensorId};
-use crate::drivers::sdio_dma::SdioDmaBlockDevice;
+use crate::drivers::{
+    lcd_fsmc::{LcdFsmc, SCREEN_WIDTH},
+    ov7725::SccbBus,
+    sdio_dma::SdioDmaBlockDevice,
+};
+
+macro_rules! put {
+    ($lcd:expr, $y:expr, $fg:expr, $($arg:tt)*) => {
+        row($lcd, $y, $fg, format_args!($($arg)*))
+    };
+}
 
 /// Runs the interactive bringup self-test screen until `KEYSHOT` (`PF2`) is pressed.
 pub fn run(
@@ -37,288 +32,155 @@ pub fn run(
     watchdog: &mut Watchdog,
     dial_orientation: DialOrientation,
 ) {
-    lcd.fill_screen(rangefinder::JET_BLACK);
-
-    // Header bar and framing hairlines.
-    draw_str(
+    let bg = Some(rf::JET_BLACK);
+    lcd.fill_screen(rf::JET_BLACK);
+    draw_text(
         lcd,
-        &FONT_8X13_BOLD,
         12,
         10,
         "C3M1 HARDWARE SELF-TEST",
-        rangefinder::PURE_WHITE,
-        rangefinder::JET_BLACK,
+        TextStyle::new(MonoFontId::Font8x13Bold, rf::PURE_WHITE, bg),
     );
-    lcd.fill_rect(0, 28, SCREEN_WIDTH, 1, rangefinder::CRIMSON);
-    lcd.fill_rect(0, 212, SCREEN_WIDTH, 1, rangefinder::HAIRLINE);
-    draw_str(
+    lcd.fill_rect(0, 28, SCREEN_WIDTH, 1, rf::CRIMSON);
+    lcd.fill_rect(0, 212, SCREEN_WIDTH, 1, rf::HAIRLINE);
+    draw_text(
         lcd,
-        &FONT_6X12,
         12,
         220,
         "Press KEYSHOT (PF2) to continue normal boot",
-        rangefinder::MUTED,
-        rangefinder::JET_BLACK,
+        TextStyle::new(MonoFontId::Font6x12, rf::MUTED, bg),
     );
 
-    // Probe OV7725 once on entry (SCCB identity is static unless ribbon is reseated).
-    let sensor_probe = sccb.probe_sensor_id();
-    render_sensor_row(lcd, sensor_probe);
-
-    // Wait for KEYSHOT to be released first if it happened to be held at power-on.
-    while inputs.is_shutter_pressed() {
-        watchdog.feed();
-        board::delay_ms(20);
+    match sccb.probe_sensor_id() {
+        Ok(id) if id.is_ov7725() => put!(
+            lcd,
+            40,
+            classic::GREEN,
+            "OV7725 : OK PID={:02X} VER={:02X} MID={:04X}",
+            id.pid,
+            id.ver,
+            id.mid()
+        ),
+        Ok(id) => put!(
+            lcd,
+            40,
+            rf::WARN_AMBER,
+            "OV7725 : BAD ID {:02X}/{:02X} MID={:04X}",
+            id.pid,
+            id.ver,
+            id.mid()
+        ),
+        Err(_) => put!(lcd, 40, rf::CRIMSON, "OV7725 : SCCB NACK (check ribbon)"),
     }
 
-    let mut last_sd_present = !inputs.is_sd_card_present();
+    wait_shutter_release(inputs, watchdog);
 
+    let mut last_sd = !inputs.is_sd_card_present();
     loop {
         watchdog.feed();
-
-        // 1. Live SD card detect (`PB7`) + block count on insertion.
         let sd_present = inputs.is_sd_card_present();
-        if sd_present != last_sd_present {
-            last_sd_present = sd_present;
-            let sd_blocks = if sd_present {
+        if sd_present != last_sd {
+            last_sd = sd_present;
+            let blocks = if sd_present {
                 sdio.init_card().ok()
             } else {
                 sdio.reset_state();
                 None
             };
-            render_sd_row(lcd, sd_present, sd_blocks);
+            match (sd_present, blocks) {
+                (false, _) => put!(
+                    lcd,
+                    66,
+                    rf::WARN_AMBER,
+                    "SD PB7 : OUT (no card seated)         "
+                ),
+                (true, Some(n)) => put!(
+                    lcd,
+                    66,
+                    classic::GREEN,
+                    "SD PB7 : IN  {n} blks ({} MiB)  ",
+                    n / 2048
+                ),
+                (true, None) => put!(
+                    lcd,
+                    66,
+                    rf::CRIMSON,
+                    "SD PB7 : IN  INIT FAILED              "
+                ),
+            }
         }
 
-        // 2. Live VREFINT-compensated battery voltage (`PA1` ADC1_IN1 + `ADC1_IN17`).
-        let mv = adc.read_compensated_mv().unwrap_or(0);
-        render_battery_row(lcd, mv);
-
-        // 3. Live 16-position BCD shutter dial (`PF6..PF9`).
-        let raw_bcd = inputs.read_shutter_dial_bcd();
-        let dial = ShutterDial::from_gpio_nibble(raw_bcd, dial_orientation);
-        render_dial_row(lcd, raw_bcd, dial);
-
-        // 4. Live film-advance lever (`PF10`).
-        render_lever_row(lcd, inputs.is_film_lever_active());
-
-        // 5. Live tactile buttons (`PF1`, `PF2`, `PF3`, `PA3`).
-        render_buttons_row(lcd, inputs);
+        render_live_rows(lcd, inputs, adc, dial_orientation);
 
         if inputs.is_shutter_pressed() {
-            // Debounce and wait for release before proceeding to boot screen.
             board::delay_ms(30);
-            while inputs.is_shutter_pressed() {
-                watchdog.feed();
-                board::delay_ms(20);
-            }
+            wait_shutter_release(inputs, watchdog);
             break;
         }
-
         board::delay_ms(50);
     }
 }
 
-fn render_sensor_row(lcd: &mut LcdFsmc, probe: Result<SensorId, CameraError>) {
-    let mut line = StackStr::<48>::new();
-    let color = match probe {
-        Ok(id) if id.is_ov7725() => {
-            let _ = write!(
-                line,
-                "OV7725 : OK PID={:02X} VER={:02X} MID={:04X}",
-                id.pid,
-                id.ver,
-                id.mid()
-            );
-            classic::GREEN
-        }
-        Ok(id) => {
-            let _ = write!(
-                line,
-                "OV7725 : BAD ID {:02X}/{:02X} MID={:04X}",
-                id.pid,
-                id.ver,
-                id.mid()
-            );
-            rangefinder::WARN_AMBER
-        }
-        Err(_) => {
-            let _ = write!(line, "OV7725 : SCCB NACK (check ribbon)");
-            rangefinder::CRIMSON
-        }
-    };
-    draw_row(lcd, 40, line.as_str(), color);
-}
-
-fn render_sd_row(lcd: &mut LcdFsmc, present: bool, blocks: Option<u32>) {
-    let mut line = StackStr::<48>::new();
-    let color = if !present {
-        let _ = write!(line, "SD PB7 : OUT (no card seated)         ");
-        rangefinder::WARN_AMBER
-    } else if let Some(count) = blocks {
-        let mib = count / 2048;
-        let _ = write!(line, "SD PB7 : IN  {count} blks ({mib} MiB)  ");
-        classic::GREEN
-    } else {
-        let _ = write!(line, "SD PB7 : IN  INIT FAILED              ");
-        rangefinder::CRIMSON
-    };
-    draw_row(lcd, 66, line.as_str(), color);
-}
-
-fn render_battery_row(lcd: &mut LcdFsmc, mv: u16) {
-    let (whole, frac) = split_volts_hundredths(mv);
-    let level = classify_battery(mv);
-    let (tag, color) = match level {
+fn render_live_rows(
+    lcd: &mut LcdFsmc,
+    inputs: &UserInputs,
+    adc: &mut BatteryAdc,
+    dial_orientation: DialOrientation,
+) {
+    let mv = adc.read_compensated_mv().unwrap_or(0);
+    let (w, f) = split_volts_hundredths(mv);
+    let (tag, col) = match classify_battery(mv) {
         BatteryLevel::Normal => ("OK  ", classic::GREEN),
-        BatteryLevel::Low => ("LOW ", rangefinder::WARN_AMBER),
-        BatteryLevel::Critical => ("CRIT", rangefinder::CRIMSON),
+        BatteryLevel::Low => ("LOW ", rf::WARN_AMBER),
+        BatteryLevel::Critical => ("CRIT", rf::CRIMSON),
     };
-    let mut line = StackStr::<48>::new();
-    let _ = write!(
-        line,
-        "VBAT   : {mv:4} mV ({whole}.{frac:02}V) [{tag}]      "
+    put!(
+        lcd,
+        92,
+        col,
+        "VBAT   : {mv:4} mV ({w}.{f:02}V) [{tag}]      "
     );
-    draw_row(lcd, 92, line.as_str(), color);
-}
 
-fn render_dial_row(lcd: &mut LcdFsmc, raw_bcd: u8, dial: ShutterDial) {
-    let mut line = StackStr::<48>::new();
-    let _ = write!(
-        line,
-        "DIAL   : BCD={raw_bcd:2} (0x{raw_bcd:X}) -> 1/{:<4}       ",
-        dial.denominator()
+    let bcd = inputs.read_shutter_dial_bcd();
+    let den = ShutterDial::from_gpio_nibble(bcd, dial_orientation).denominator();
+    put!(
+        lcd,
+        118,
+        rf::PURE_WHITE,
+        "DIAL   : BCD={bcd:2} (0x{bcd:X}) -> 1/{den:<4}       "
     );
-    draw_row(lcd, 118, line.as_str(), rangefinder::PURE_WHITE);
-}
 
-fn render_lever_row(lcd: &mut LcdFsmc, active: bool) {
-    let (state, color) = if active {
-        ("ACTIVE (LOW) ", rangefinder::CRIMSON)
+    let (st, col) = if inputs.is_film_lever_active() {
+        ("ACTIVE (LOW) ", rf::CRIMSON)
     } else {
-        ("IDLE   (HIGH)", rangefinder::PURE_WHITE)
+        ("IDLE   (HIGH)", rf::PURE_WHITE)
     };
-    let mut line = StackStr::<48>::new();
-    let _ = write!(line, "LEVER  : PF10 {state}             ");
-    draw_row(lcd, 144, line.as_str(), color);
-}
+    put!(lcd, 144, col, "LEVER  : PF10 {st}             ");
 
-fn render_buttons_row(lcd: &mut LcdFsmc, inputs: &UserInputs) {
-    let iso = u8::from(inputs.is_iso_pressed());
-    let shot = u8::from(inputs.is_shutter_pressed());
-    let zoom = u8::from(inputs.is_zoom4x_pressed());
-    let rst = u8::from(inputs.is_counter_reset_pressed());
-
-    let mut line = StackStr::<48>::new();
-    let _ = write!(
-        line,
-        "KEYS   : PF1:{iso} PF2:{shot} PF3:{zoom} PA3:{rst}    "
+    let (k1, k2, k3, kr) = (
+        u8::from(inputs.is_iso_pressed()),
+        u8::from(inputs.is_shutter_pressed()),
+        u8::from(inputs.is_zoom4x_pressed()),
+        u8::from(inputs.is_counter_reset_pressed()),
     );
-    draw_row(lcd, 170, line.as_str(), rangefinder::PURE_WHITE);
+    put!(
+        lcd,
+        170,
+        rf::PURE_WHITE,
+        "KEYS   : PF1:{k1} PF2:{k2} PF3:{k3} PA3:{kr}    "
+    );
 }
 
-fn draw_row(lcd: &mut LcdFsmc, y: u16, text: &str, fg: u16) {
-    draw_str(lcd, &FONT_6X12, 12, y, text, fg, rangefinder::JET_BLACK);
-}
-
-fn draw_str(lcd: &mut LcdFsmc, font: &MonoFont<'_>, x: u16, y: u16, text: &str, fg: u16, bg: u16) {
-    let glyph_w = font.character_size.width;
-    let glyph_h = font.character_size.height;
-    let glyphs_per_row = font.image.size().width / glyph_w;
-    if glyph_w == 0 || glyph_h == 0 || glyphs_per_row == 0 {
-        return;
-    }
-
-    let advance = u16::try_from(glyph_w + font.character_spacing).unwrap_or(8);
-    let mut cursor_x = x;
-    for ch in text.chars() {
-        let Ok(idx) = u32::try_from(font.glyph_mapping.index(ch)) else {
-            continue;
-        };
-        let col = idx % glyphs_per_row;
-        let row = idx / glyphs_per_row;
-        let Ok(src_x) = i32::try_from(col * glyph_w) else {
-            continue;
-        };
-        let Ok(src_y) = i32::try_from(row * glyph_h) else {
-            continue;
-        };
-
-        let area = Rectangle::new(Point::new(src_x, src_y), font.character_size);
-        let mut target = LcdGlyphTarget {
-            lcd,
-            origin_x: cursor_x,
-            origin_y: y,
-            fg,
-            bg,
-        };
-        let _ = font.image.draw_sub_image(&mut target, &area);
-        cursor_x = cursor_x.saturating_add(advance);
+fn wait_shutter_release(inputs: &UserInputs, watchdog: &mut Watchdog) {
+    while inputs.is_shutter_pressed() {
+        watchdog.feed();
+        board::delay_ms(20);
     }
 }
 
-struct LcdGlyphTarget<'a> {
-    lcd: &'a mut LcdFsmc,
-    origin_x: u16,
-    origin_y: u16,
-    fg: u16,
-    bg: u16,
-}
-
-impl OriginDimensions for LcdGlyphTarget<'_> {
-    fn size(&self) -> Size {
-        Size::new(u32::from(SCREEN_WIDTH), u32::from(SCREEN_HEIGHT))
-    }
-}
-
-impl DrawTarget for LcdGlyphTarget<'_> {
-    type Color = BinaryColor;
-    type Error = Infallible;
-
-    fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
-    where
-        I: IntoIterator<Item = Pixel<Self::Color>>,
-    {
-        for Pixel(pt, bit) in pixels {
-            if let (Ok(gx), Ok(gy)) = (u16::try_from(pt.x), u16::try_from(pt.y)) {
-                let color = match bit {
-                    BinaryColor::On => self.fg,
-                    BinaryColor::Off => self.bg,
-                };
-                self.lcd.draw_pixel(
-                    self.origin_x.saturating_add(gx),
-                    self.origin_y.saturating_add(gy),
-                    color,
-                );
-            }
-        }
-        Ok(())
-    }
-}
-
-struct StackStr<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StackStr<N> {
-    const fn new() -> Self {
-        Self {
-            buf: [0; N],
-            len: 0,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-    }
-}
-
-impl<const N: usize> core::fmt::Write for StackStr<N> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let bytes = s.as_bytes();
-        let copy = bytes.len().min(N.saturating_sub(self.len));
-        self.buf[self.len..self.len + copy].copy_from_slice(&bytes[..copy]);
-        self.len += copy;
-        Ok(())
-    }
+fn row(lcd: &mut LcdFsmc, y: u16, fg: u16, args: fmt::Arguments<'_>) {
+    let mut line = StackStr::<48>::new();
+    let _ = line.write_fmt(args);
+    let style = TextStyle::new(MonoFontId::Font6x12, fg, Some(rf::JET_BLACK));
+    draw_text(lcd, 12, y, line.as_str(), style);
 }

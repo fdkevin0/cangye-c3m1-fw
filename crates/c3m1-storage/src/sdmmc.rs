@@ -9,9 +9,10 @@ use embedded_sdmmc::{
     RawDirectory, RawFile, RawVolume, TimeSource, Timestamp, VolumeIdx, VolumeManager,
 };
 
-use crate::block::{BlockDevice, BLOCK_SIZE};
-use crate::error::StorageError;
-use crate::storage::{FileHandle, Storage};
+use crate::{BlockDevice, FileHandle, Sector, Storage, StorageError, BLOCK_SIZE};
+
+// Safe stack batch size (4 * 512 = 2 KiB) for multi-block CMD18/CMD25 transfers without `unsafe`.
+const MULTI_BLOCK_BATCH: usize = 4;
 
 /// Deterministic timestamp source (`2026-01-01 00:00:00`) for boards without an LSE RTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -31,9 +32,6 @@ impl TimeSource for FixedTimeSource {
 }
 
 /// Bridges a [`BlockDevice`] (`&mut self`) to `embedded_sdmmc::BlockDevice` (`&self`).
-///
-/// Enforces card-presence checks prior to every sector transfer so hot-removal surfaces
-/// immediately as [`StorageError::CardRemoved`].
 #[derive(Debug)]
 pub struct SdmmcBlockBridge<D> {
     inner: RefCell<D>,
@@ -65,6 +63,55 @@ impl<D> SdmmcBlockBridge<D> {
     }
 }
 
+fn checked_lba<E>(start: u32, offset: usize) -> Result<u32, StorageError<E>> {
+    let delta = u32::try_from(offset).unwrap_or(u32::MAX);
+    u32::try_from(offset)
+        .ok()
+        .and_then(|d| start.checked_add(d))
+        .ok_or(StorageError::OutOfBounds {
+            lba: start,
+            count: delta,
+            total_blocks: 0,
+        })
+}
+
+// Keep the 2 KiB staging buffer off the single-block stack frame.
+#[inline(never)]
+fn read_multi<D: BlockDevice>(
+    dev: &mut D,
+    blocks: &mut [Block],
+    start: u32,
+) -> Result<(), StorageError<D::Error>> {
+    let mut batch = [[0u8; BLOCK_SIZE]; MULTI_BLOCK_BATCH];
+    for (chunk_idx, chunk) in blocks.chunks_mut(MULTI_BLOCK_BATCH).enumerate() {
+        let lba = checked_lba(start, chunk_idx * MULTI_BLOCK_BATCH)?;
+        let dst = &mut batch[..chunk.len()];
+        dev.read_blocks(lba, dst)?;
+        for (block, sector) in chunk.iter_mut().zip(dst.iter()) {
+            block.contents = *sector;
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn write_multi<D: BlockDevice>(
+    dev: &mut D,
+    blocks: &[Block],
+    start: u32,
+) -> Result<(), StorageError<D::Error>> {
+    let mut batch = [[0u8; BLOCK_SIZE]; MULTI_BLOCK_BATCH];
+    for (chunk_idx, chunk) in blocks.chunks(MULTI_BLOCK_BATCH).enumerate() {
+        let lba = checked_lba(start, chunk_idx * MULTI_BLOCK_BATCH)?;
+        let src: &mut [Sector] = &mut batch[..chunk.len()];
+        for (sector, block) in src.iter_mut().zip(chunk.iter()) {
+            *sector = block.contents;
+        }
+        dev.write_blocks(lba, src)?;
+    }
+    Ok(())
+}
+
 impl<D> SdmmcBlockDevice for SdmmcBlockBridge<D>
 where
     D: BlockDevice,
@@ -72,54 +119,28 @@ where
 {
     type Error = StorageError<D::Error>;
 
-    fn read(&self, blocks: &mut [Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
+    fn read(&self, blocks: &mut [Block], start: BlockIdx) -> Result<(), Self::Error> {
         let mut dev = self.inner.borrow_mut();
         if !dev.is_card_present() {
             return Err(StorageError::CardRemoved);
         }
-
-        for (offset, block) in blocks.iter_mut().enumerate() {
-            let delta = u32::try_from(offset).map_err(|_| StorageError::OutOfBounds {
-                lba: start_block_idx.0,
-                count: u32::MAX,
-                total_blocks: 0,
-            })?;
-            let lba = start_block_idx
-                .0
-                .checked_add(delta)
-                .ok_or(StorageError::OutOfBounds {
-                    lba: start_block_idx.0,
-                    count: delta,
-                    total_blocks: 0,
-                })?;
-            dev.read_blocks(lba, core::slice::from_mut(&mut block.contents))?;
+        match blocks {
+            [] => Ok(()),
+            [b] => dev.read_blocks(start.0, core::slice::from_mut(&mut b.contents)),
+            many => read_multi(&mut *dev, many, start.0),
         }
-        Ok(())
     }
 
-    fn write(&self, blocks: &[Block], start_block_idx: BlockIdx) -> Result<(), Self::Error> {
+    fn write(&self, blocks: &[Block], start: BlockIdx) -> Result<(), Self::Error> {
         let mut dev = self.inner.borrow_mut();
         if !dev.is_card_present() {
             return Err(StorageError::CardRemoved);
         }
-
-        for (offset, block) in blocks.iter().enumerate() {
-            let delta = u32::try_from(offset).map_err(|_| StorageError::OutOfBounds {
-                lba: start_block_idx.0,
-                count: u32::MAX,
-                total_blocks: 0,
-            })?;
-            let lba = start_block_idx
-                .0
-                .checked_add(delta)
-                .ok_or(StorageError::OutOfBounds {
-                    lba: start_block_idx.0,
-                    count: delta,
-                    total_blocks: 0,
-                })?;
-            dev.write_blocks(lba, core::slice::from_ref(&block.contents))?;
+        match blocks {
+            [] => Ok(()),
+            [b] => dev.write_blocks(start.0, core::slice::from_ref(&b.contents)),
+            many => write_multi(&mut *dev, many, start.0),
         }
-        Ok(())
     }
 
     fn num_blocks(&self) -> Result<BlockCount, Self::Error> {
@@ -127,19 +148,8 @@ where
         if !dev.is_card_present() {
             return Err(StorageError::CardRemoved);
         }
-        let count = dev.num_blocks()?;
-        Ok(BlockCount(count))
+        Ok(BlockCount(dev.num_blocks()?))
     }
-}
-
-struct MountedState {
-    volume: RawVolume,
-    root_dir: RawDirectory,
-}
-
-struct OpenCaptureFile {
-    handle_id: u32,
-    raw_file: RawFile,
 }
 
 /// Pure-Rust [`Storage`] implementation backed by `embedded-sdmmc` (FAT16/FAT32).
@@ -149,8 +159,8 @@ where
     D::Error: 'static,
 {
     manager: VolumeManager<SdmmcBlockBridge<D>, FixedTimeSource, 4, 2, 1>,
-    mounted: Option<MountedState>,
-    open_file: Option<OpenCaptureFile>,
+    mounted: Option<(RawVolume, RawDirectory)>,
+    open_file: Option<(u32, RawFile)>,
     next_handle_id: u32,
 }
 
@@ -180,14 +190,14 @@ where
         self.mounted.is_some()
     }
 
-    /// Closes any open handles and unmounts the active volume (for example after card removal).
+    /// Closes any open handles and unmounts the active volume.
     pub fn unmount(&mut self) {
-        if let Some(open) = self.open_file.take() {
-            let _ = self.manager.close_file(open.raw_file);
+        if let Some((_, file)) = self.open_file.take() {
+            let _ = self.manager.close_file(file);
         }
-        if let Some(mounted) = self.mounted.take() {
-            let _ = self.manager.close_dir(mounted.root_dir);
-            let _ = self.manager.close_volume(mounted.volume);
+        if let Some((vol, dir)) = self.mounted.take() {
+            let _ = self.manager.close_dir(dir);
+            let _ = self.manager.close_volume(vol);
         }
     }
 
@@ -195,24 +205,19 @@ where
     #[must_use]
     pub fn into_inner(mut self) -> D {
         self.unmount();
-        let (bridge, _time) = self.manager.free();
-        bridge.into_inner()
+        self.manager.free().0.into_inner()
     }
 
-    /// Provides mutable access to the underlying block device (useful in tests and diagnostics).
+    /// Provides mutable access to the underlying block device.
     pub fn with_device_mut<R>(&self, f: impl FnOnce(&mut D) -> R) -> R {
         self.manager.device(|bridge| bridge.with_device_mut(f))
     }
 
     fn ensure_card_present(&self) -> Result<(), StorageError<D::Error>> {
-        let present = self
-            .manager
-            .device(|bridge| bridge.with_device(BlockDevice::is_card_present));
-        if present {
-            Ok(())
-        } else {
-            Err(StorageError::CardRemoved)
-        }
+        self.manager
+            .device(|b| b.with_device(BlockDevice::is_card_present))
+            .then_some(())
+            .ok_or(StorageError::CardRemoved)
     }
 }
 
@@ -226,20 +231,15 @@ where
     fn mount(&mut self) -> Result<(), StorageError<Self::Error>> {
         self.unmount();
         self.ensure_card_present()?;
-
         let volume = self
             .manager
             .open_raw_volume(VolumeIdx(0))
             .map_err(map_sdmmc_error)?;
-        let root_dir = match self.manager.open_root_dir(volume) {
-            Ok(dir) => dir,
-            Err(err) => {
-                let _ = self.manager.close_volume(volume);
-                return Err(map_sdmmc_error(err));
-            }
-        };
-
-        self.mounted = Some(MountedState { volume, root_dir });
+        let root_dir = self.manager.open_root_dir(volume).map_err(|err| {
+            let _ = self.manager.close_volume(volume);
+            map_sdmmc_error(err)
+        })?;
+        self.mounted = Some((volume, root_dir));
         Ok(())
     }
 
@@ -248,29 +248,20 @@ where
         filename: &CaptureFilename,
     ) -> Result<FileHandle, StorageError<Self::Error>> {
         self.ensure_card_present()?;
-        let Some(mounted) = self.mounted.as_ref() else {
+        let Some((_, root_dir)) = self.mounted else {
             return Err(StorageError::NotMounted);
         };
         if self.open_file.is_some() {
             return Err(StorageError::AlreadyOpen);
         }
-
         let raw_file = self
             .manager
-            .open_file_in_dir(
-                mounted.root_dir,
-                filename.as_str(),
-                Mode::ReadWriteCreateOrTruncate,
-            )
+            .open_file_in_dir(root_dir, filename.as_str(), Mode::ReadWriteCreateOrTruncate)
             .map_err(map_sdmmc_error)?;
-
-        let handle_id = self.next_handle_id;
+        let id = self.next_handle_id;
         self.next_handle_id = self.next_handle_id.wrapping_add(1).max(1);
-        self.open_file = Some(OpenCaptureFile {
-            handle_id,
-            raw_file,
-        });
-        Ok(FileHandle::from_raw(handle_id))
+        self.open_file = Some((id, raw_file));
+        Ok(FileHandle::from_raw(id))
     }
 
     fn write_aligned(
@@ -282,71 +273,56 @@ where
             return Err(StorageError::UnalignedWrite { len: data.len() });
         }
         self.ensure_card_present()?;
-
-        let Some(open) = self.open_file.as_ref() else {
+        let Some((_, raw_file)) = self.open_file.filter(|&(id, _)| id == handle.id()) else {
             return Err(StorageError::InvalidHandle);
         };
-        if open.handle_id != handle.id() {
-            return Err(StorageError::InvalidHandle);
-        }
-
         self.manager
-            .write(open.raw_file, data)
+            .write(raw_file, data)
             .map_err(map_sdmmc_error)?;
         Ok(data.len())
     }
 
     fn close(&mut self, handle: FileHandle) -> Result<(), StorageError<Self::Error>> {
-        let matches = self
-            .open_file
-            .as_ref()
-            .is_some_and(|open| open.handle_id == handle.id());
-        if !matches {
+        let Some((_, raw_file)) = self.open_file.take_if(|(id, _)| *id == handle.id()) else {
             return Err(StorageError::InvalidHandle);
-        }
-
-        let open = self
-            .open_file
-            .take()
-            .expect("open_file verified present above");
-        let flush_res = self.manager.flush_file(open.raw_file);
-        let close_res = self.manager.close_file(open.raw_file);
-        flush_res.map_err(map_sdmmc_error)?;
-        close_res.map_err(map_sdmmc_error)?;
-        Ok(())
+        };
+        let (f, c) = (
+            self.manager.flush_file(raw_file),
+            self.manager.close_file(raw_file),
+        );
+        f.map_err(map_sdmmc_error)?;
+        c.map_err(map_sdmmc_error)
     }
 
     fn scan_max_index(&mut self) -> Result<Option<u32>, StorageError<Self::Error>> {
         self.ensure_card_present()?;
-        let Some(mounted) = self.mounted.as_ref() else {
+        let Some((_, root_dir)) = self.mounted else {
             return Err(StorageError::NotMounted);
         };
-
         let mut max_index: Option<u32> = None;
         self.manager
-            .iterate_dir(mounted.root_dir, |entry| {
-                let base = entry.name.base_name();
-                let ext = entry.name.extension();
+            .iterate_dir(root_dir, |entry| {
+                let (base, ext) = (entry.name.base_name(), entry.name.extension());
                 if base.len() == 8 && ext.len() == 3 {
-                    let mut name_buf = [0u8; 12];
-                    name_buf[..8].copy_from_slice(base);
-                    name_buf[8] = b'.';
-                    name_buf[9..12].copy_from_slice(ext);
-                    if let Ok(name_str) = core::str::from_utf8(&name_buf) {
-                        if let Some(idx) = CaptureFilename::parse_index(name_str) {
-                            max_index = Some(max_index.map_or(idx, |prev| prev.max(idx)));
-                        }
+                    let mut buf = [0u8; 12];
+                    buf[..8].copy_from_slice(base);
+                    buf[8] = b'.';
+                    buf[9..12].copy_from_slice(ext);
+                    if let Some(idx) = core::str::from_utf8(&buf)
+                        .ok()
+                        .and_then(CaptureFilename::parse_index)
+                    {
+                        max_index = Some(max_index.map_or(idx, |prev| prev.max(idx)));
                     }
                 }
                 ControlFlow::Continue(())
             })
             .map_err(map_sdmmc_error)?;
-
         Ok(max_index)
     }
 }
 
-fn map_sdmmc_error<E>(err: SdmmcError<StorageError<E>>) -> StorageError<E>
+pub(crate) fn map_sdmmc_error<E>(err: SdmmcError<StorageError<E>>) -> StorageError<E>
 where
     E: core::error::Error + 'static,
 {
